@@ -3,11 +3,12 @@
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | M1 | Same-namespace file references and Policy documents | Resolution, mounting and Policy-document publication implemented. Secret metadata/TLS watches landed in #146; cache/importer safety (1F-i), general source routing with integration coverage (1F-ii), remaining guide coverage/validation (1G) and e2e verification remain open. |
-| M2 | Proxy-owned service account token projections | Tasks 2A-1–2A-3 implemented and reviewed; 2A-3 merged in #149 (`389e01e`). Account resolution (2A-4) is implemented locally using #146's watch pattern; checkpoint A remains open. Nine consolidated tasks remain for references, withdrawal, runtime proof and operator guidance. |
+| M2 | Proxy-owned service account token projections | Identity, token mounts, account resolution and inline/Policy token aliases are implemented; checkpoints A and B passed. Seven consolidated tasks remain, starting with withdrawal. Cross-namespace Secret/ConfigMap sources remain blocked. Runtime proof and operator guidance remain open. |
 | M3 | Cross-namespace Secret/ConfigMap delivery | Proposed; no detailed plan yet. |
 
 The current implementation supports cross-namespace Policies without file
-dependencies; those declaring files report `ResolvedRefs=False`. Detailed
+dependencies or with token-only files; those declaring Secret or ConfigMap
+files report `ResolvedRefs=False`. Detailed
 progress is tracked in the [milestone plans](../planning/core-file-references-plan.md).
 
 Related work: [Core filter file dependencies #93](https://github.com/praxis-proxy/gateway-controller/issues/93).

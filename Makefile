@@ -156,7 +156,7 @@ test-unit: ## Run unit tests.
 	go test -race -v $(GO_TEST_FLAGS) ./api/... ./cmd/... ./pkg/...
 
 .PHONY: test-integration
-test-integration: manifests generate setup-envtest ginkgo ## Run integration tests against envtest.
+test-integration: manifests generate setup-envtest ginkgo kustomize ## Run integration tests against envtest.
 	@K8S_VERSION="$(ENVTEST_K8S_VERSION)"; \
 	if [ -z "$$K8S_VERSION" ]; then echo "ERROR: Failed to detect Kubernetes version"; exit 1; fi; \
 	KUBEBUILDER_ASSETS="$$("$(ENVTEST)" use "$$K8S_VERSION" --bin-dir "$(LOCALBIN)" -p path)" || { \
@@ -165,7 +165,7 @@ test-integration: manifests generate setup-envtest ginkgo ## Run integration tes
 	if [ -z "$$KUBEBUILDER_ASSETS" ]; then \
 		echo "ERROR: envtest reported no asset path for Kubernetes $$K8S_VERSION"; exit 1; \
 	fi; \
-	export KUBEBUILDER_ASSETS; \
+	export KUBEBUILDER_ASSETS KUSTOMIZE="$(KUSTOMIZE)"; \
 	echo "$(GINKGO) $(GINKGO_FLAGS) ./test/integration/..."; \
 	$(GINKGO) $(GINKGO_FLAGS) ./test/integration/...
 
@@ -190,7 +190,7 @@ test-e2e: ginkgo ## Run e2e tests against a kind cluster (see kind-up).
 	E2E_CLIENT_IMAGE="$(E2E_CLIENT_IMAGE)" $(GINKGO) $(GINKGO_FLAGS) --timeout=30m ./test/e2e/...
 
 .PHONY: coverage
-coverage: setup-envtest ## Run unit and integration tests with coverage.
+coverage: setup-envtest kustomize ## Run unit and integration tests with coverage.
 	@K8S_VERSION="$(ENVTEST_K8S_VERSION)"; \
 	if [ -z "$$K8S_VERSION" ]; then echo "ERROR: Failed to detect Kubernetes version"; exit 1; fi; \
 	KUBEBUILDER_ASSETS="$$("$(ENVTEST)" use "$$K8S_VERSION" --bin-dir "$(LOCALBIN)" -p path)" || { \
@@ -199,7 +199,7 @@ coverage: setup-envtest ## Run unit and integration tests with coverage.
 	if [ -z "$$KUBEBUILDER_ASSETS" ]; then \
 		echo "ERROR: envtest reported no asset path for Kubernetes $$K8S_VERSION"; exit 1; \
 	fi; \
-	export KUBEBUILDER_ASSETS; \
+	export KUBEBUILDER_ASSETS KUSTOMIZE="$(KUSTOMIZE)"; \
 	go test -coverprofile=cover.out -covermode=atomic -coverpkg=./api/...,./pkg/... \
 		./api/... ./cmd/... ./pkg/... ./test/integration/... && \
 	go tool cover -func=cover.out | tail -1

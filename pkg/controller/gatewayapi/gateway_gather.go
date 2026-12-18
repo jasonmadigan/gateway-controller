@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -24,11 +25,15 @@ import (
 type gathering struct {
 	*attach.Input
 	routes []*unstructured.Unstructured
+	// the parent statuses of the routes refused for fields the controller
+	// does not know, which attach never sees
+	refused []attach.RouteStatus
 }
 
 // gather reads what attaching a gateway's routes takes: the routes that name
 // it and what they and its listeners refer to. a referent that does not
-// exist is left out, which is how attach learns it is missing. everything is in
+// exist is left out, which is how attach learns it is missing, and so is a
+// route or grant with a field the controller does not know. everything is in
 // a fixed order, so the same cluster gives attach the same input.
 func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gateway) (*gathering, error) {
 	input := &attach.Input{ControllerName: ControllerName, Gateway: gateway}
@@ -44,11 +49,15 @@ func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gatew
 	granting := gatewayGrantNamespaces(gateway)
 	var services []types.NamespacedName
 	for i := range routes.Items {
-		route, err := decode[gatewayv1.HTTPRoute](&routes.Items[i])
+		route, unknown, err := decode[gatewayv1.HTTPRoute](&routes.Items[i])
 		if err != nil {
 			return nil, err
 		}
 		found.routes = append(found.routes, &routes.Items[i])
+		if len(unknown) > 0 {
+			found.refused = append(found.refused, refusedRoute(route, key, notUnderstood(kindHTTPRoute, unknown)))
+			continue
+		}
 		input.Routes = append(input.Routes, route)
 		namespaces = append(namespaces, route.Namespace)
 		granting = append(granting, routeGrantNamespaces(route)...)
@@ -75,11 +84,14 @@ func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gatew
 			return nil, fmt.Errorf("list referencegrants in %s: %w", namespace, err)
 		}
 		for i := range grants.Items {
-			grant, err := decode[gatewayv1.ReferenceGrant](&grants.Items[i])
+			grant, unknown, err := decode[gatewayv1.ReferenceGrant](&grants.Items[i])
 			if err != nil {
 				return nil, err
 			}
-			input.ReferenceGrants = append(input.ReferenceGrants, grant)
+			// one with a field the controller does not know grants nothing
+			if len(unknown) == 0 {
+				input.ReferenceGrants = append(input.ReferenceGrants, grant)
+			}
 		}
 	}
 	slices.SortFunc(input.ReferenceGrants, func(a, b *gatewayv1.ReferenceGrant) int {
@@ -123,6 +135,28 @@ func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gatew
 	}
 
 	return found, nil
+}
+
+// refusedRoute returns the parent statuses of a route the controller does not
+// act on: not accepted by any parentRef that names the gateway, saying why.
+func refusedRoute(route *gatewayv1.HTTPRoute, gateway types.NamespacedName, why string) attach.RouteStatus {
+	status := attach.RouteStatus{Namespace: route.Namespace, Name: route.Name}
+	for _, ref := range route.Spec.ParentRefs {
+		if named, ok := parentGateway(route.Namespace, ref); !ok || named != gateway {
+			continue
+		}
+		status.Parents = append(status.Parents, gatewayv1.RouteParentStatus{
+			ParentRef:      ref,
+			ControllerName: ControllerName,
+			Conditions: []metav1.Condition{{
+				Type:    string(gatewayv1.RouteConditionAccepted),
+				Status:  metav1.ConditionFalse,
+				Reason:  string(gatewayv1.RouteReasonUnsupportedValue),
+				Message: why,
+			}},
+		})
+	}
+	return status
 }
 
 // get reads one object and reports whether it exists.

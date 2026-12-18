@@ -3,6 +3,7 @@ package gatewayapi
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -13,7 +14,8 @@ import (
 
 // the layer watches and reads the gateway api kinds raw, not as its types: a
 // CRD newer than them can carry a field they do not know, which decoding into
-// them drops without a word. raw objects are
+// them drops without a word, and a field that narrows or guards what an
+// object asks for must not be left out of what is served. raw objects are
 // read from the manager's cache, never through its client, whose unstructured
 // reads go to the apiserver.
 var (
@@ -37,20 +39,52 @@ func rawList(kind schema.GroupVersionKind) *unstructured.UnstructuredList {
 	return list
 }
 
-// decode converts a raw object into the layer's type.
+// decode converts a raw object into the layer's type, and lists the fields
+// the type does not know of what the object asks for. those under status and
+// metadata are left out: status is what controllers report, and metadata is
+// kubernetes' own, newer in a newer cluster without changing the request.
 func decode[T any, PT interface {
 	*T
 	client.Object
-}](obj *unstructured.Unstructured) (PT, error) {
+}](obj *unstructured.Unstructured) (PT, []string, error) {
 	typed := PT(new(T))
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), typed); err != nil {
-		return nil, fmt.Errorf("read %s %s: %w", obj.GetKind(), client.ObjectKeyFromObject(obj), err)
+	err := runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidation(obj.UnstructuredContent(), typed, true)
+	strict, isStrict := runtime.AsStrictDecodingError(err)
+	if err != nil && !isStrict {
+		return nil, nil, fmt.Errorf("read %s %s: %w", obj.GetKind(), client.ObjectKeyFromObject(obj), err)
 	}
-	return typed, nil
+
+	var unknown []string
+	if isStrict {
+		for _, found := range strict.Errors() {
+			field := strings.TrimSuffix(strings.TrimPrefix(found.Error(), `unknown field "`), `"`)
+			if !under(field, "status") && !under(field, "metadata") {
+				unknown = append(unknown, field)
+			}
+		}
+	}
+	return typed, unknown, nil
+}
+
+// under reports whether a field path is the top-level field or within it.
+func under(field, top string) bool {
+	rest, found := strings.CutPrefix(field, top)
+	return found && (rest == "" || rest[0] == '.' || rest[0] == '[')
+}
+
+// notUnderstood says why the controller does not act on an object of the
+// kind that has fields its types do not know.
+func notUnderstood(kind string, unknown []string) string {
+	if len(unknown) == 1 {
+		return fmt.Sprintf("%s is a field the controller does not understand, so it does not act on this %s",
+			unknown[0], kind)
+	}
+	return fmt.Sprintf("%s and %s are fields the controller does not understand, so it does not act on this %s",
+		strings.Join(unknown[:len(unknown)-1], ", "), unknown[len(unknown)-1], kind)
 }
 
 // decodeLoose reads a raw object as the layer's type, for what decides only
-// which objects to look at.
+// which objects to look at: what it does not know is weighed when they are.
 func decodeLoose[T any, PT interface {
 	*T
 	client.Object
@@ -59,7 +93,7 @@ func decodeLoose[T any, PT interface {
 	if !ok {
 		return nil, false
 	}
-	decoded, err := decode[T, PT](rawObj)
+	decoded, _, err := decode[T, PT](rawObj)
 	return decoded, err == nil
 }
 

@@ -13,6 +13,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	"sigs.k8s.io/gateway-api/pkg/consts"
 )
 
 type GatewayClassReconciler struct {
@@ -40,7 +41,7 @@ func (r *GatewayClassReconciler) reconcile(ctx context.Context, req ctrl.Request
 		}
 		return fmt.Errorf("get gatewayclass: %w", err)
 	}
-	class, err := decode[gatewayv1.GatewayClass](rawClass)
+	class, unknown, err := decode[gatewayv1.GatewayClass](rawClass)
 	if err != nil {
 		return err
 	}
@@ -51,7 +52,7 @@ func (r *GatewayClassReconciler) reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	original := class.DeepCopy()
-	setStatus(class)
+	setStatus(class, unknown)
 	if equality.Semantic.DeepEqual(original.Status, class.Status) {
 		return nil
 	}
@@ -71,9 +72,15 @@ func managed(class *gatewayv1.GatewayClass) bool {
 }
 
 // classRefusal says why the controller does not provision gateways of the
-// class, which is what its Accepted condition reports; empty when it does.
-func classRefusal(class *gatewayv1.GatewayClass) (gatewayv1.GatewayClassConditionReason, string) {
+// class, which is what its Accepted condition reports, given the fields of the
+// class it does not know; empty when it does.
+func classRefusal(class *gatewayv1.GatewayClass, unknown []string) (gatewayv1.GatewayClassConditionReason, string) {
 	switch {
+	case len(unknown) > 0:
+		// only CRDs newer than the api the controller is built against give a
+		// class fields its types do not know
+		return gatewayv1.GatewayClassReasonUnsupportedVersion, notUnderstood("GatewayClass", unknown) +
+			". The controller is built for Gateway API " + consts.BundleVersion
 	case class.Spec.ParametersRef != nil:
 		return gatewayv1.GatewayClassReasonInvalidParameters,
 			"spec.parametersRef is set, but GatewayClass parameters are not supported yet"
@@ -81,8 +88,8 @@ func classRefusal(class *gatewayv1.GatewayClass) (gatewayv1.GatewayClassConditio
 	return "", ""
 }
 
-func setStatus(class *gatewayv1.GatewayClass) {
-	if reason, refusal := classRefusal(class); refusal != "" {
+func setStatus(class *gatewayv1.GatewayClass, unknown []string) {
+	if reason, refusal := classRefusal(class, unknown); refusal != "" {
 		class.Status.SupportedFeatures = nil
 		meta.SetStatusCondition(&class.Status.Conditions, metav1.Condition{
 			Type:               string(gatewayv1.GatewayClassConditionStatusAccepted),

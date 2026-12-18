@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	"sigs.k8s.io/gateway-api/pkg/consts"
 )
 
 const otherController = "example.net/gateway-controller"
@@ -121,7 +122,7 @@ func TestSetStatus(t *testing.T) {
 		t.Parallel()
 
 		class := testClass(ControllerName)
-		setStatus(class)
+		setStatus(class, nil)
 
 		requireAccepted(t, class)
 	})
@@ -131,25 +132,38 @@ func TestSetStatus(t *testing.T) {
 
 		class := testClass(ControllerName)
 		class.Spec.ParametersRef = parametersRef()
-		setStatus(class)
+		setStatus(class, nil)
 
 		requireParametersRefused(t, class)
+	})
+
+	t.Run("refuses a class with fields the controller does not know", func(t *testing.T) {
+		t.Parallel()
+
+		class := testClass(ControllerName)
+		// the fields outrank parametersRef: what they ask is unknown
+		class.Spec.ParametersRef = parametersRef()
+		setStatus(class, []string{"spec.extension", "spec.tiers[0].name"})
+
+		requireRefused(t, class, gatewayv1.GatewayClassReasonUnsupportedVersion,
+			"spec.extension and spec.tiers[0].name are fields the controller does not understand",
+			"Gateway API "+consts.BundleVersion)
 	})
 
 	t.Run("follows the spec from accepted to refused and back", func(t *testing.T) {
 		t.Parallel()
 
 		class := testClass(ControllerName)
-		setStatus(class)
+		setStatus(class, nil)
 
 		class.Spec.ParametersRef = parametersRef()
 		class.Generation = 2
-		setStatus(class)
+		setStatus(class, nil)
 		requireParametersRefused(t, class)
 
 		class.Spec.ParametersRef = nil
 		class.Generation = 3
-		setStatus(class)
+		setStatus(class, nil)
 		requireAccepted(t, class)
 	})
 
@@ -164,7 +178,7 @@ func TestSetStatus(t *testing.T) {
 		}
 		class := testClass(ControllerName)
 		class.Status.Conditions = append(class.Status.Conditions, theirs)
-		setStatus(class)
+		setStatus(class, nil)
 
 		requireAccepted(t, class)
 		if got := meta.FindStatusCondition(class.Status.Conditions, theirs.Type); got == nil || *got != theirs {
@@ -176,9 +190,9 @@ func TestSetStatus(t *testing.T) {
 		t.Parallel()
 
 		class := testClass(ControllerName)
-		setStatus(class)
+		setStatus(class, nil)
 		first := class.Status.DeepCopy()
-		setStatus(class)
+		setStatus(class, nil)
 
 		if !equality.Semantic.DeepEqual(*first, class.Status) {
 			t.Errorf("status = %+v on a second pass, was %+v", class.Status, *first)
@@ -273,6 +287,30 @@ func TestReconcileAcceptsItsOwnClassWithOneStatusWrite(t *testing.T) {
 	}
 	if sent.status != 1 || sent.other != 0 {
 		t.Errorf("sent %d status and %d other writes over two passes, want 1 and 0", sent.status, sent.other)
+	}
+}
+
+// a class read from a newer CRD with a field the controller does not know is
+// refused, naming the field, rather than accepted for what the controller
+// can read of it
+func TestReconcileRefusesFieldsItDoesNotKnow(t *testing.T) {
+	t.Parallel()
+
+	c := testClient(t, servedNewer(gatewayClassKind, types.NamespacedName{Name: "praxis"}, func(obj map[string]any) {
+		setField(t, obj, "spec.extension", map[string]any{"mode": "strict"})
+		// fields under status are what controllers report, and do not count
+		setField(t, obj, "status.observedBundle", "v9")
+	}), testClass(ControllerName))
+
+	if err := reconcileClass(t, c); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	class := storedClass(t, c)
+	requireRefused(t, class, gatewayv1.GatewayClassReasonUnsupportedVersion,
+		"spec.extension is a field the controller does not understand, so it does not act on this GatewayClass")
+	accepted := meta.FindStatusCondition(class.Status.Conditions, string(gatewayv1.GatewayClassConditionStatusAccepted))
+	if strings.Contains(accepted.Message, "status.") {
+		t.Errorf("message %q counts a status field", accepted.Message)
 	}
 }
 

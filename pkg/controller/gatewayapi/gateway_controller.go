@@ -95,11 +95,11 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, r.release(ctx, req.NamespacedName)
 	}
-	gateway, err := decode[gatewayv1.Gateway](rawGateway)
+	gateway, unknown, err := decode[gatewayv1.Gateway](rawGateway)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	class, err := r.class(ctx, gateway)
+	class, classUnknown, err := r.class(ctx, gateway)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -123,10 +123,13 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, r.writeRouteStatuses(ctx, req.NamespacedName, nil, nil)
 	}
 	// a class the controller does not accept is not served, as if the gateway
-	// had left it, but the gateway is still told why
+	// had left it, and nor is a gateway with a field the controller does not
+	// know, which can narrow or guard what it asks for; either is told why
 	refusal := ""
-	if _, why := classRefusal(class); why != "" {
+	if _, why := classRefusal(class, classUnknown); why != "" {
 		refusal = fmt.Sprintf("GatewayClass %q is not accepted: %s", class.Name, why)
+	} else if len(unknown) > 0 {
+		refusal = notUnderstood(kindGateway, unknown)
 	}
 	if refusal != "" {
 		original := gateway.DeepCopy()
@@ -185,7 +188,7 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	setGatewayStatus(gateway, attached, outcome.condition(), addresses, outcome.unserved)
 	var routesErr error
 	if !gate.holdRoutes {
-		routesErr = r.writeRouteStatuses(ctx, req.NamespacedName, found.routes, attached.Routes)
+		routesErr = r.writeRouteStatuses(ctx, req.NamespacedName, found.routes, slices.Concat(attached.Routes, found.refused))
 	}
 	if err := errors.Join(r.patchGatewayStatus(ctx, original, gateway), routesErr, outcome.err); err != nil {
 		return ctrl.Result{}, err
@@ -203,22 +206,23 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	return ctrl.Result{RequeueAfter: retry}, nil
 }
 
-// class returns the gateway's class when it names this controller; nil when
-// it names another or does not exist.
-func (r *GatewayReconciler) class(ctx context.Context, gateway *gatewayv1.Gateway) (*gatewayv1.GatewayClass, error) {
+// class returns the gateway's class when it names this controller, with the
+// fields of it the controller does not know; nil when it names another or
+// does not exist.
+func (r *GatewayReconciler) class(ctx context.Context, gateway *gatewayv1.Gateway) (*gatewayv1.GatewayClass, []string, error) {
 	rawClass := raw(gatewayClassKind)
 	err := r.cache.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, rawClass)
 	if apierrors.IsNotFound(err) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("get gatewayclass: %w", err)
+		return nil, nil, fmt.Errorf("get gatewayclass: %w", err)
 	}
-	class, err := decode[gatewayv1.GatewayClass](rawClass)
+	class, unknown, err := decode[gatewayv1.GatewayClass](rawClass)
 	if err != nil || !managed(class) {
-		return nil, err
+		return nil, nil, err
 	}
-	return class, nil
+	return class, unknown, nil
 }
 
 // going reports a gateway being deleted, itself or with its namespace.
@@ -308,11 +312,11 @@ func classChanges() predicate.Predicate {
 		if !isRaw {
 			return "", false
 		}
-		class, err := decode[gatewayv1.GatewayClass](rawClass)
+		class, unknown, err := decode[gatewayv1.GatewayClass](rawClass)
 		if err != nil || !managed(class) {
 			return "", false
 		}
-		_, refusal := classRefusal(class)
+		_, refusal := classRefusal(class, unknown)
 		return refusal, true
 	}
 	return predicate.Funcs{
@@ -372,16 +376,22 @@ func (r *GatewayReconciler) gatewaysOfRoute(_ context.Context, obj client.Object
 
 // gatewaysOfGrant maps a grant to the gateways whose references it can allow:
 // those in a namespace it grants from that refer into its own, and those of
-// the routes there that do.
+// the routes there that do. a grant with a field the controller does not know
+// grants nothing, which they have to hear of too; having no status, the grant
+// is reported in the log.
 func (r *GatewayReconciler) gatewaysOfGrant(ctx context.Context, obj client.Object) []reconcile.Request {
 	rawGrant, ok := obj.(*unstructured.Unstructured)
 	if !ok {
 		return nil
 	}
-	grant, err := decode[gatewayv1.ReferenceGrant](rawGrant)
+	grant, unknown, err := decode[gatewayv1.ReferenceGrant](rawGrant)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "read referencegrant", "name", obj.GetName(), "namespace", obj.GetNamespace())
 		return nil
+	}
+	if len(unknown) > 0 {
+		logf.FromContext(ctx).Info("referencegrant grants nothing: "+notUnderstood("ReferenceGrant", unknown),
+			"name", grant.Name, "namespace", grant.Namespace)
 	}
 
 	var affected []types.NamespacedName

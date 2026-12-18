@@ -392,7 +392,7 @@ func (r *GatewayReconciler) writeRouteStatus(ctx context.Context, route *unstruc
 	gateway types.NamespacedName, desired []gatewayv1.RouteParentStatus,
 ) error {
 	key := client.ObjectKeyFromObject(route)
-	typed, err := decode[gatewayv1.HTTPRoute](route)
+	typed, _, err := decode[gatewayv1.HTTPRoute](route)
 	if err != nil {
 		return err
 	}

@@ -122,6 +122,12 @@ func TestGatewaysOfGrant(t *testing.T) {
 	requireRequests(t, "a grant into a namespace nothing refers to",
 		r.gatewaysOfGrant(t.Context(), asRaw(t, grant("elsewhere", kindHTTPRoute, "apps"))), requests())
 	requireRequests(t, "a grant to another group's kinds", r.gatewaysOfGrant(t.Context(), asRaw(t, other)), requests())
+	// one that grants nothing now, for a field the controller does not know,
+	// still has to reach the gateways it granted to
+	newer := asRaw(t, grant("backends", kindHTTPRoute, "apps"))
+	setField(t, newer.Object, "spec.extension", "on")
+	requireRequests(t, "a grant with a field the controller does not know", r.gatewaysOfGrant(t.Context(), newer),
+		requests("edge"))
 }
 
 func TestGatewaysOfBackend(t *testing.T) {
@@ -169,6 +175,8 @@ func TestClassChanges(t *testing.T) {
 	described.Spec.Description = new("described")
 	ours, theirs := asRaw(t, class), asRaw(t, other)
 	refused, theirsRefused := asRaw(t, withParameters(class)), asRaw(t, withParameters(other))
+	newer := asRaw(t, class)
+	setField(t, newer.Object, "spec.extension", "on")
 
 	if !passes.Create(event.CreateEvent{Object: ours}) || !passes.Delete(event.DeleteEvent{Object: ours}) {
 		t.Error("a class of this controller coming or going does not pass")
@@ -182,6 +190,9 @@ func TestClassChanges(t *testing.T) {
 	}
 	if passes.Update(event.UpdateEvent{ObjectOld: ours, ObjectNew: asRaw(t, described)}) {
 		t.Error("a change that leaves the class accepted passes")
+	}
+	if !passes.Update(event.UpdateEvent{ObjectOld: ours, ObjectNew: newer}) {
+		t.Error("a class that gains a field the controller does not know does not pass")
 	}
 	if passes.Update(event.UpdateEvent{ObjectOld: theirs, ObjectNew: theirsRefused}) {
 		t.Error("a change to another controller's class passes")

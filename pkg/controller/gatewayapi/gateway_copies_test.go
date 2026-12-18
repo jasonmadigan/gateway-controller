@@ -336,7 +336,7 @@ func TestReconcileRefusesAListenerWhoseCopyIsTaken(t *testing.T) {
 	if ports := tr.compiledFrom.Ports; len(ports) != 1 || ports[0].Listeners[0].Name != "http" {
 		t.Errorf("compiled %+v, want the http listener alone", ports)
 	}
-	if got := published(t, c); len(got) != 3 {
+	if got := published(t, c); len(got) != 4 {
 		t.Errorf("published %d objects, want the rest served", len(got))
 	}
 

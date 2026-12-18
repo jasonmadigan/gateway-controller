@@ -134,6 +134,10 @@ func TestGatewayWorkload(t *testing.T) {
 	if want := map[string]string{gatewayv1.GatewayNameLabelKey: testGatewayKey.Name}; !maps.Equal(workload.ExtraLabels, want) {
 		t.Errorf("extra labels = %v, want %v", workload.ExtraLabels, want)
 	}
+	if !workload.PublishServiceAccount || workload.Spec.ServiceAccountName != testWorkload {
+		t.Errorf("publish serviceaccount = %v as %q, want one of the workload's name",
+			workload.PublishServiceAccount, workload.Spec.ServiceAccountName)
+	}
 	if !workload.PromptConfigDelivery || !workload.ServeConfigRevision || !workload.DrainOnStop ||
 		!workload.RollOnlyForStartupSettings || !workload.KeepRolloutRestart {
 		t.Errorf("prompt config delivery = %v, serve config revision = %v, drain on stop = %v, roll only for startup settings = %v, "+

@@ -46,7 +46,7 @@ Custom metrics, registered alongside controller-runtime's built-ins:
 |---|---|---|
 | `gateway_controller_reconcile_outcomes_total` | `controller` (`proxy`, `policy`), `outcome` | Reconciles by outcome. Unlike the built-in reconcile counter, this counts terminal-in-status failures that return no error — `validation_error`, `render_error`, `service_family_conflict`, `unresolved_refs`, `invalid_document` — which the built-in records as success. `succeeded`, `error`, and `not_found` (the no-op reconcile of a deleted object) complete the vocabulary. |
 | `gateway_controller_unresolved_reference_proxies` | — | Proxies whose references are unresolved, each requeued to poll every 30s: the apiserver load that poll represents. Process state, so it reads empty until the first reconcile after a restart repopulates it. |
-| `gateway_controller_publication_failures_total` | `stage` (`configmap`, `policydocuments`, `deployment`, `service`) | Failed child-resource publications by stage, for a Proxy or a Gateway; the reconcile returns an error and the workqueue retries. |
+| `gateway_controller_publication_failures_total` | `stage` (`configmap`, `policydocuments`, `serviceaccount`, `deployment`, `service`) | Failed child-resource publications by stage, for a Proxy or a Gateway; the reconcile returns an error and the workqueue retries. |
 | `gateway_controller_publication_failed_proxies` | — | Number of Proxies whose last observed publication attempt failed. Repeated failures count once per Proxy. A successful publication or deletion removes the Proxy from the gauge. |
 | `gateway_controller_policy_status_conflicts_total` | `writer` (`policy`, `proxy`) | Optimistic-lock conflicts while patching policy status — the two-writer contention on shared policies that is otherwise silent; the workqueue retries from a fresh read. |
 
@@ -127,10 +127,13 @@ sets `parametersRef` is refused with `InvalidParameters`, and its Gateways are
 not served.
 
 Each Gateway of an accepted class runs Praxis in a Deployment behind a
-LoadBalancer Service, both named `<gateway>-<class>` (shortened, with a hash,
-where that is not a valid Service name), with its config in a ConfigMap. The
-Gateway owns all three. HTTPRoutes attach to its listeners and get a parent
-status entry for it; a rule Praxis cannot serve is left out and reported there.
+LoadBalancer Service, as a ServiceAccount of its own, all named
+`<gateway>-<class>` (shortened, with a hash, where that is not a valid Service
+name), with its config in a ConfigMap. The Gateway owns all four. The
+ServiceAccount mounts no API token, and what others add to it, annotations and
+image pull secrets for example, is kept. HTTPRoutes attach to its listeners
+and get a parent status entry for it; a rule Praxis cannot serve is left out
+and reported there.
 A listener certificate from another namespace is served from a copy, as
 described below. The Gateway is `Programmed` once its Deployment is ready,
 every ready pod serves its current config and its Service has a load balancer

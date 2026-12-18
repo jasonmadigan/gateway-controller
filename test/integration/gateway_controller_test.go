@@ -198,9 +198,13 @@ var _ = Describe("Gateway Controller", func() {
 		GinkgoHelper()
 
 		Eventually(func(gom Gomega, ctx context.Context) {
-			for _, obj := range workloadObjects(ctx, gom, gateway.Name+"-"+className) {
+			name := gateway.Name + "-" + className
+			// a gateway's pods run as a serviceaccount of its own, which a proxy's do not have
+			account := &corev1.ServiceAccount{}
+			get(ctx, gom, account, name)
+			for _, obj := range append(workloadObjects(ctx, gom, name), account) {
 				owner := metav1.GetControllerOf(obj)
-				gom.Expect(owner).NotTo(BeNil())
+				gom.Expect(owner).NotTo(BeNil(), "%T", obj)
 				gom.Expect(owner.Kind).To(Equal("Gateway"))
 				gom.Expect(owner.UID).To(Equal(gateway.UID))
 			}
@@ -217,7 +221,7 @@ var _ = Describe("Gateway Controller", func() {
 			for _, configMap := range configMaps.Items {
 				gom.Expect(configMap.Name).NotTo(HavePrefix(name+"-config"), "configmap %s", configMap.Name)
 			}
-			for _, obj := range []client.Object{&appsv1.Deployment{}, &corev1.Service{}} {
+			for _, obj := range []client.Object{&appsv1.Deployment{}, &corev1.Service{}, &corev1.ServiceAccount{}} {
 				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, obj)
 				gom.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "%T %s: %v", obj, name, err)
 			}
@@ -330,6 +334,12 @@ var _ = Describe("Gateway Controller", func() {
 			gom.Expect(service.Spec.Ports).To(HaveLen(1))
 			gom.Expect(service.Spec.Ports[0].Port).To(BeEquivalentTo(80))
 			gom.Expect(service.Spec.Ports[0].TargetPort.String()).To(Equal("port-80"))
+			// the pods' identity is the gateway's alone, and comes with no API token
+			gom.Expect(deploy.Spec.Template.Spec.ServiceAccountName).To(Equal(workload))
+			account := &corev1.ServiceAccount{}
+			get(ctx, gom, account, workload)
+			gom.Expect(account.Labels).To(HaveKeyWithValue(gatewayv1.GatewayNameLabelKey, gatewayName))
+			gom.Expect(account.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
 
 			got := &gatewayv1.Gateway{}
 			get(ctx, gom, got, gatewayName)
@@ -610,6 +620,29 @@ var _ = Describe("Gateway Controller", func() {
 		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())
 	})
 
+	It("puts back what it sets on a Gateway's ServiceAccount and keeps what others add", func(ctx context.Context) {
+		gateway := createGateway(ctx, gatewayName, className)
+		expectPublishedBy(ctx, gateway)
+		name := gatewayName + "-" + className
+
+		account := &corev1.ServiceAccount{}
+		get(ctx, Default, account, name)
+		// what a cloud identity binding and a registry controller add, and an
+		// edit that would hand the pods an API token
+		account.Annotations = map[string]string{"example.com/cloud-identity": "edge"}
+		account.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}}
+		account.AutomountServiceAccountToken = new(true)
+		Expect(k8sClient.Update(ctx, account)).To(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			got := &corev1.ServiceAccount{}
+			get(ctx, gom, got, name)
+			gom.Expect(got.AutomountServiceAccountToken).To(HaveValue(BeFalse()))
+			gom.Expect(got.Annotations).To(HaveKeyWithValue("example.com/cloud-identity", "edge"))
+			gom.Expect(got.ImagePullSecrets).To(ConsistOf(corev1.LocalObjectReference{Name: "registry"}))
+		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())
+	})
+
 	It("holds a route's status back until the pods serve the config that carries it", func(ctx context.Context) {
 		const pod = "edge-praxis-5d4f-x2k9q"
 		lagging.set(namespace, pod)
@@ -872,6 +905,30 @@ var _ = Describe("Gateway Controller", func() {
 		}).WithContext(ctx).WithTimeout(quietPeriod).Should(Succeed())
 	})
 
+	It("runs no pod as a ServiceAccount someone else made under its workload's name", func(ctx context.Context) {
+		workload := gatewayName + "-" + className
+		theirs := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+			Name: workload, Namespace: namespace, Annotations: map[string]string{"example.com/role": "admin"},
+		}}
+		Expect(k8sClient.Create(ctx, theirs)).To(Succeed())
+
+		gateway := createGateway(ctx, gatewayName, className)
+		expectProgrammed(ctx, gateway, metav1.ConditionFalse, gatewayv1.GatewayReasonNoResources,
+			gatewayv1.ListenerReasonPending)
+		got := &gatewayv1.Gateway{}
+		get(ctx, Default, got, gatewayName)
+		Expect(meta.FindStatusCondition(got.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed)).Message).
+			To(ContainSubstring("ServiceAccount %q exists and has no controller", workload))
+
+		Consistently(func(gom Gomega, ctx context.Context) {
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: workload}, &appsv1.Deployment{})
+			gom.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "deployment: %v", err)
+			account := &corev1.ServiceAccount{}
+			get(ctx, gom, account, workload)
+			gom.Expect(account.ResourceVersion).To(Equal(theirs.ResourceVersion))
+		}).WithContext(ctx).WithTimeout(quietPeriod).Should(Succeed())
+	})
+
 	It("serves no Gateway of a class it does not accept, and serves it once the class is", func(ctx context.Context) {
 		// a GatewayClass parametersRef is not supported, so it is how a class
 		// stops being accepted
@@ -970,7 +1027,9 @@ var _ = Describe("Gateway Controller", func() {
 		Expect(k8sClient.Patch(ctx, gateway, patch)).To(Succeed())
 
 		Eventually(func(gom Gomega, ctx context.Context) {
-			for _, obj := range workloadObjects(ctx, gom, gatewayName+"-"+moved) {
+			account := &corev1.ServiceAccount{}
+			get(ctx, gom, account, gatewayName+"-"+moved)
+			for _, obj := range append(workloadObjects(ctx, gom, gatewayName+"-"+moved), account) {
 				gom.Expect(metav1.IsControlledBy(obj, gateway)).To(BeTrue(), "%T", obj)
 			}
 		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())

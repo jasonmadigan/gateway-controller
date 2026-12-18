@@ -24,18 +24,20 @@ const (
 	indexRouteBackends = ".spec.rules.backendRefs.service"
 	// gateways by the name of their class
 	indexGatewayClass = ".spec.gatewayClassName"
-	// configmaps, deployments and services by the name of the gateway that
-	// controls them
+	// configmaps, serviceaccounts, deployments and services by the name of the
+	// gateway that controls them
 	indexOwnerGateway = ".metadata.ownerReferences.gateway"
 	// endpointslices by the name of their service
 	indexSliceService = ".metadata.labels.serviceName"
 )
 
 const (
-	kindGateway   = "Gateway"
-	kindHTTPRoute = "HTTPRoute"
-	kindService   = "Service"
-	kindSecret    = "Secret"
+	kindGateway        = "Gateway"
+	kindHTTPRoute      = "HTTPRoute"
+	kindService        = "Service"
+	kindSecret         = "Secret"
+	kindConfigMap      = "ConfigMap"
+	kindServiceAccount = "ServiceAccount"
 )
 
 // setupIndexes registers the layer's indexes: on the manager's cache for the
@@ -53,6 +55,7 @@ func setupIndexes(ctx context.Context, shared, backends client.FieldIndexer) err
 		{shared, raw(httpRouteKind), indexRouteBackends, routeBackendKeys},
 		{shared, raw(gatewayKind), indexGatewayClass, gatewayClassKeys},
 		{shared, configMapMeta(), indexOwnerGateway, ownerGatewayKeys},
+		{shared, metaOf(kindServiceAccount), indexOwnerGateway, ownerGatewayKeys},
 		{shared, &appsv1.Deployment{}, indexOwnerGateway, ownerGatewayKeys},
 		{shared, &corev1.Service{}, indexOwnerGateway, ownerGatewayKeys},
 		{backends, &discoveryv1.EndpointSlice{}, indexSliceService, sliceServiceKeys},
@@ -74,9 +77,22 @@ func setupIndexes(ctx context.Context, shared, backends client.FieldIndexer) err
 // alone. a typed read there would start an informer on the contents of every
 // configmap in the cluster.
 func configMapMeta() *metav1.PartialObjectMetadata {
+	return metaOf(kindConfigMap)
+}
+
+// metaOf is an object of a core kind the manager's cache holds as metadata
+// alone: a configmap or a serviceaccount.
+func metaOf(kind string) *metav1.PartialObjectMetadata {
 	obj := &metav1.PartialObjectMetadata{}
-	obj.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
+	obj.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind(kind))
 	return obj
+}
+
+// metaListOf lists objects of such a kind.
+func metaListOf(kind string) *metav1.PartialObjectMetadataList {
+	list := &metav1.PartialObjectMetadataList{}
+	list.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind(kind + "List"))
+	return list
 }
 
 // parentGateway returns the gateway a parentRef names. an unset namespace is

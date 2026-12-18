@@ -412,6 +412,165 @@ func TestWorkload_ExtraLabelFindings(t *testing.T) {
 	}
 }
 
+// TestWorkload_PublishServiceAccount gives the pods an identity of their own, which mounts no API token.
+func TestWorkload_PublishServiceAccount(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.Spec.ServiceAccountName = "edge-identity"
+	workload.PublishServiceAccount = true
+	workload.ExtraLabels = map[string]string{"gateway.networking.k8s.io/gateway-name": "edge"}
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner).Build()
+	// the account is not there to resolve: the publisher writes it
+	publishWorkload(t, &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}, workload)
+
+	account := &corev1.ServiceAccount{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: workload.Namespace, Name: "edge-identity"}, account); err != nil {
+		t.Fatalf("get serviceaccount: %v", err)
+	}
+	if ref := metav1.GetControllerOf(account); ref == nil || ref.UID != owner.UID {
+		t.Errorf("serviceaccount controller owner = %+v, want the workload's owner", ref)
+	}
+	want := map[string]string{"gateway.networking.k8s.io/gateway-name": "edge", managedByLabel: managedByValue}
+	if !reflect.DeepEqual(account.Labels, want) {
+		t.Errorf("serviceaccount labels = %v, want %v", account.Labels, want)
+	}
+	if account.AutomountServiceAccountToken == nil || *account.AutomountServiceAccountToken {
+		t.Errorf("automountServiceAccountToken = %v, want false: Praxis never calls the API server", account.AutomountServiceAccountToken)
+	}
+	deploy := &appsv1.Deployment{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: workload.Namespace, Name: workload.Name}, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if got := deploy.Spec.Template.Spec.ServiceAccountName; got != "edge-identity" {
+		t.Errorf("pods run as %q, want the published serviceaccount", got)
+	}
+}
+
+// TestWorkload_PublishServiceAccountIsOptIn requires the account the spec names and writes none unless the workload asks, as for
+// every Proxy.
+func TestWorkload_PublishServiceAccountIsOptIn(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.Spec.ServiceAccountName = "edge-identity"
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered, renderErr, err := publisher.Render(ctx, workload)
+	if renderErr != nil || err != nil {
+		t.Fatalf("render: %v, %v", renderErr, err)
+	}
+	want := []string{`serviceAccount "edge-identity" not found`}
+	if got := publisher.ResolveReferences(ctx, workload, rendered); !slices.Equal(got, want) {
+		t.Errorf("unresolved = %q, want %q", got, want)
+	}
+	if _, err := publisher.Publish(ctx, workload, rendered); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	err = cl.Get(ctx, types.NamespacedName{Namespace: workload.Namespace, Name: "edge-identity"}, &corev1.ServiceAccount{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("get serviceaccount = %v, want none written", err)
+	}
+}
+
+// TestWorkload_PublishServiceAccountNeverAdopts stops at an account the owner does not control, before a pod could run as it.
+func TestWorkload_PublishServiceAccountNeverAdopts(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.Spec.ServiceAccountName = "edge-identity"
+	workload.PublishServiceAccount = true
+	// an account someone else made, which may hold rights the workload was never given
+	theirs := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: "edge-identity", Namespace: workload.Namespace, CreationTimestamp: metav1.Now(),
+		Annotations: map[string]string{"example.com/role": "admin"},
+	}}
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner, theirs).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered, renderErr, err := publisher.Render(ctx, workload)
+	if renderErr != nil || err != nil {
+		t.Fatalf("render: %v, %v", renderErr, err)
+	}
+
+	_, err = publisher.Publish(ctx, workload, rendered)
+	status, ok := errors.AsType[*apierrors.StatusError](err)
+	if !ok || !apierrors.IsConflict(err) || status.ErrStatus.Details == nil ||
+		status.ErrStatus.Details.Kind != "serviceaccounts" || status.ErrStatus.Details.Name != "edge-identity" {
+		t.Fatalf("publish = %v, want a conflict that names the serviceaccount", err)
+	}
+	deploys := &appsv1.DeploymentList{}
+	if err := cl.List(ctx, deploys); err != nil || len(deploys.Items) != 0 {
+		t.Errorf("deployments = %d, %v, want none: its pods would run as the account", len(deploys.Items), err)
+	}
+	got := &corev1.ServiceAccount{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(theirs), got); err != nil {
+		t.Fatalf("get serviceaccount: %v", err)
+	}
+	if len(got.OwnerReferences) != 0 || len(got.Labels) != 0 || got.AutomountServiceAccountToken != nil {
+		t.Errorf("serviceaccount = %+v, want it left as it was", got)
+	}
+}
+
+// TestWorkload_PublishServiceAccountKeepsWhatOthersSet restores what the publisher sets on its account and leaves the rest.
+func TestWorkload_PublishServiceAccountKeepsWhatOthersSet(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.Spec.ServiceAccountName = "edge-identity"
+	workload.PublishServiceAccount = true
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	publishWorkload(t, publisher, workload)
+
+	key := types.NamespacedName{Namespace: workload.Namespace, Name: "edge-identity"}
+	account := &corev1.ServiceAccount{}
+	if err := cl.Get(ctx, key, account); err != nil {
+		t.Fatalf("get serviceaccount: %v", err)
+	}
+	// what a cloud identity binding and a registry controller add, and what an edit undoes
+	account.Annotations = map[string]string{"example.com/cloud-identity": "edge"}
+	account.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}}
+	account.Labels = map[string]string{"kept": "label"}
+	account.AutomountServiceAccountToken = new(true)
+	if err := cl.Update(ctx, account); err != nil {
+		t.Fatalf("update serviceaccount: %v", err)
+	}
+	publishWorkload(t, publisher, workload)
+
+	if err := cl.Get(ctx, key, account); err != nil {
+		t.Fatalf("get serviceaccount: %v", err)
+	}
+	if want := map[string]string{"kept": "label", managedByLabel: managedByValue}; !reflect.DeepEqual(account.Labels, want) {
+		t.Errorf("labels = %v, want %v", account.Labels, want)
+	}
+	if account.AutomountServiceAccountToken == nil || *account.AutomountServiceAccountToken {
+		t.Errorf("automountServiceAccountToken = %v, want false again", account.AutomountServiceAccountToken)
+	}
+	if account.Annotations["example.com/cloud-identity"] != "edge" || len(account.ImagePullSecrets) != 1 {
+		t.Errorf("annotations = %v, imagePullSecrets = %v, want both kept", account.Annotations, account.ImagePullSecrets)
+	}
+}
+
+// TestWorkload_PublishServiceAccountNeedsItsName reports a workload that asks for an account and names none.
+func TestWorkload_PublishServiceAccountNeedsItsName(t *testing.T) {
+	t.Parallel()
+
+	workload, _ := nonProxyWorkload()
+	workload.PublishServiceAccount = true
+	want := []string{"spec.serviceAccountName: required to publish the ServiceAccount"}
+	if got := workload.Validate(); !slices.Equal(got, want) {
+		t.Errorf("Validate() = %q, want %q", got, want)
+	}
+}
+
 // tlsSecret returns a kubernetes.io/tls Secret whose certificate and key are told apart by content.
 func tlsSecret(name, content string) *corev1.Secret {
 	return &corev1.Secret{

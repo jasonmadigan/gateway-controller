@@ -130,7 +130,7 @@ func TestReconcileRefusesAGatewayWithFieldsItDoesNotKnow(t *testing.T) {
 	}), testGateway(), testRoute(testRouteName, parentRef("edge")))
 	tr := &translation{}
 	mustReconcileGateway(t, c, tr)
-	if got := published(t, c); len(got) != 3 {
+	if got := published(t, c); len(got) != 4 {
 		t.Fatalf("published %d objects, want the gateway served first", len(got))
 	}
 
@@ -159,8 +159,8 @@ func TestReconcileRefusesAGatewayWithFieldsItDoesNotKnow(t *testing.T) {
 	// without the field it is served again
 	newer = false
 	mustReconcileGateway(t, c, tr)
-	if got := published(t, c); len(got) != 3 {
-		t.Errorf("published %d objects once the field is gone, want 3", len(got))
+	if got := published(t, c); len(got) != 4 {
+		t.Errorf("published %d objects once the field is gone, want 4", len(got))
 	}
 	requireCondition(t, storedGateway(t, c).Status.Conditions, string(gatewayv1.GatewayConditionAccepted),
 		metav1.ConditionTrue, string(gatewayv1.GatewayReasonAccepted), 1)

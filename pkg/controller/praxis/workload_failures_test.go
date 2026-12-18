@@ -29,6 +29,7 @@ func TestWorkloadPublisher_FailedChildWrite(t *testing.T) {
 		reason string
 	}{
 		{child: &corev1.ConfigMap{}, stage: stageConfigMap, reason: "ConfigMapPublicationFailed"},
+		{child: &corev1.ServiceAccount{}, stage: stageServiceAccount, reason: "ServiceAccountPublicationFailed"},
 		{child: &appsv1.Deployment{}, stage: stageDeployment, reason: "DeploymentPublicationFailed"},
 		{child: &corev1.Service{}, stage: stageService, reason: "ServicePublicationFailed"},
 	} {
@@ -38,6 +39,8 @@ func TestWorkloadPublisher_FailedChildWrite(t *testing.T) {
 			ctx := context.Background()
 			scheme := proxyTestScheme(t)
 			workload, owner := nonProxyWorkload()
+			workload.Spec.ServiceAccountName = "edge-identity"
+			workload.PublishServiceAccount = true
 			cl := proxyTestClientBuilder(scheme).WithObjects(owner).WithInterceptorFuncs(interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					if reflect.TypeOf(obj) == reflect.TypeOf(tc.child) {

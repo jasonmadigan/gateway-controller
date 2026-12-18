@@ -327,7 +327,9 @@ func (r *GatewayReconciler) conflictHolder(ctx context.Context, gateway *gateway
 	)
 	switch status.ErrStatus.Details.Kind {
 	case "configmaps":
-		obj, kind = &corev1.ConfigMap{}, "ConfigMap"
+		obj, kind = &corev1.ConfigMap{}, kindConfigMap
+	case "serviceaccounts":
+		obj, kind = &corev1.ServiceAccount{}, kindServiceAccount
 	case "deployments":
 		obj, kind = &appsv1.Deployment{}, "Deployment"
 	case "services":
@@ -381,14 +383,15 @@ func (r *GatewayReconciler) addresses(ctx context.Context, gateway *gatewayv1.Ga
 // the names follow the class, which a gateway that has left it no longer
 // tells, so the objects are found by their controller in the manager's
 // cache, which holds the services and deployments that carry the managed-by
-// label and the metadata of configmaps. each delete is of the object as read:
-// one changed since, orphaned by a deletion that asked for that for example,
-// conflicts and is looked at again. keep, when set, spares what it reports.
+// label and the metadata of configmaps and serviceaccounts. each delete is of
+// the object as read: one changed since, orphaned by a deletion that asked
+// for that for example, conflicts and is looked at again. keep, when set,
+// spares what it reports.
 func (r *GatewayReconciler) unpublish(ctx context.Context, gateway types.NamespacedName, keep func(client.Object) bool) error {
-	configMaps := &metav1.PartialObjectMetadataList{}
-	configMaps.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMapList"))
 	var errs []error
-	for _, list := range []client.ObjectList{&corev1.ServiceList{}, &appsv1.DeploymentList{}, configMaps} {
+	for _, list := range []client.ObjectList{
+		&corev1.ServiceList{}, &appsv1.DeploymentList{}, metaListOf(kindServiceAccount), metaListOf(kindConfigMap),
+	} {
 		err := r.cache.List(ctx, list, client.InNamespace(gateway.Namespace),
 			client.MatchingFields{indexOwnerGateway: gateway.Name})
 		if err != nil {
@@ -402,12 +405,17 @@ func (r *GatewayReconciler) unpublish(ctx context.Context, gateway types.Namespa
 		}
 		for _, item := range items {
 			obj, ok := item.(client.Object)
-			if !ok || !obj.GetDeletionTimestamp().IsZero() || (keep != nil && keep(obj)) {
+			if !ok {
 				continue
 			}
 			if partial, ok := obj.(*metav1.PartialObjectMetadata); ok {
-				// an item of a list does not say its kind, which the delete needs
-				partial.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
+				// an item of a list does not say its kind, which keep and the delete need
+				kind := list.GetObjectKind().GroupVersionKind()
+				kind.Kind = strings.TrimSuffix(kind.Kind, "List")
+				partial.SetGroupVersionKind(kind)
+			}
+			if !obj.GetDeletionTimestamp().IsZero() || (keep != nil && keep(obj)) {
+				continue
 			}
 			err := r.Delete(ctx, obj, client.Preconditions{
 				UID:             new(obj.GetUID()),
@@ -431,8 +439,8 @@ func (r *GatewayReconciler) unpublishOthers(ctx context.Context, gateway *gatewa
 			return true
 		}
 		name := obj.GetName()
-		// configmaps are listed as metadata
-		if _, ok := obj.(*metav1.PartialObjectMetadata); !ok {
+		// all but a configmap take the workload's name
+		if obj.GetObjectKind().GroupVersionKind().Kind != kindConfigMap {
 			return name == workload
 		}
 		if name == copyRecordName(gateway.Name) {

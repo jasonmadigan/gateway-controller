@@ -274,10 +274,15 @@ type sent struct {
 }
 
 // objectKey tells apart objects of different kinds that share a name. a
-// configmap is one whether it comes typed or as metadata.
+// configmap or a serviceaccount is one whether it comes typed or as metadata.
 func objectKey(obj client.Object) string {
-	if partial, ok := obj.(*metav1.PartialObjectMetadata); ok && partial.Kind == "ConfigMap" {
-		obj = &corev1.ConfigMap{ObjectMeta: partial.ObjectMeta}
+	if partial, ok := obj.(*metav1.PartialObjectMetadata); ok {
+		switch partial.Kind {
+		case kindConfigMap:
+			obj = &corev1.ConfigMap{ObjectMeta: partial.ObjectMeta}
+		case kindServiceAccount:
+			obj = &corev1.ServiceAccount{ObjectMeta: partial.ObjectMeta}
+		}
 	}
 	return fmt.Sprintf("%T %s", obj, obj.GetName())
 }
@@ -342,6 +347,7 @@ func workloadClient(t *testing.T, funcs interceptor.Funcs, objects ...client.Obj
 		WithIndex(raw(httpRouteKind), indexRouteBackends, routeBackendKeys).
 		WithIndex(raw(gatewayKind), indexGatewayClass, gatewayClassKeys).
 		WithIndex(&corev1.ConfigMap{}, indexOwnerGateway, ownerGatewayKeys).
+		WithIndex(&corev1.ServiceAccount{}, indexOwnerGateway, ownerGatewayKeys).
 		WithIndex(&appsv1.Deployment{}, indexOwnerGateway, ownerGatewayKeys).
 		WithIndex(&corev1.Service{}, indexOwnerGateway, ownerGatewayKeys).
 		WithIndex(&discoveryv1.EndpointSlice{}, indexSliceService, sliceServiceKeys).
@@ -371,8 +377,9 @@ func gatewayReconciler(t *testing.T, c client.Client, tr *translation) *GatewayR
 // way a manager would not serve it from the raw informers: typed from the
 // cache, which starts a second informer beside the raw one, or through the
 // client, whose unstructured reads go to the apiserver. it also fails one
-// that reads a configmap typed from the cache, which holds their metadata
-// alone: a typed read starts an informer on the contents of every one.
+// that reads a configmap or a serviceaccount typed from the cache, which
+// holds their metadata alone: a typed read starts an informer on the whole
+// of every one.
 type readsChecked struct {
 	client.Client
 	t *testing.T
@@ -394,9 +401,9 @@ func (r readsChecked) check(obj runtime.Object) {
 	r.t.Helper()
 
 	switch obj.(type) {
-	case *corev1.ConfigMap, *corev1.ConfigMapList:
+	case *corev1.ConfigMap, *corev1.ConfigMapList, *corev1.ServiceAccount, *corev1.ServiceAccountList:
 		if r.cache {
-			r.t.Errorf("read %T from the cache, which holds configmap metadata alone", obj)
+			r.t.Errorf("read %T from the cache, which holds the metadata of its kind alone", obj)
 		}
 		return
 	}

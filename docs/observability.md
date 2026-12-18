@@ -44,7 +44,7 @@ controller-runtime's built-ins, the controller registers:
 | Metric | Type | What it answers |
 |---|---|---|
 | `gateway_controller_reconcile_outcomes_total` | counter | Proxy and Policy reconciles by `controller` and `outcome`, including configuration and dependency failures reported in status |
-| `gateway_controller_publication_failures_total` | counter | Failed child-resource writes by `stage` (`configmap`, `policydocuments`, `deployment`, `service`), for a Proxy or a Gateway |
+| `gateway_controller_publication_failures_total` | counter | Failed child-resource writes by `stage` (`configmap`, `policydocuments`, `serviceaccount`, `deployment`, `service`), for a Proxy or a Gateway |
 | `gateway_controller_policy_status_conflicts_total` | counter | Optimistic-lock conflicts on shared policy status, by `writer` |
 | `gateway_controller_unresolved_reference_proxies` | gauge | Proxies whose references are unresolved and are being polled |
 

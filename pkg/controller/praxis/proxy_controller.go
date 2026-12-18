@@ -317,6 +317,10 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 	return result, outcome, nil
 }
 
+// reasonServiceAccountPublicationFailed reports the one child a Proxy does not
+// have: the ServiceAccount of a workload that asks for its own.
+const reasonServiceAccountPublicationFailed = "ServiceAccountPublicationFailed"
+
 // publicationFailureMessage names the stage a child write failed at and leaves
 // out what the API server said of it.
 func publicationFailureMessage(stage publicationStage) string {
@@ -328,6 +332,7 @@ func publicationFailureMessage(stage publicationStage) string {
 var publicationFailureReasons = map[publicationStage]string{
 	stageConfigMap:       reasonConfigMapPublicationFailed,
 	stagePolicyDocuments: reasonPolicyDocumentsPublicationFailed,
+	stageServiceAccount:  reasonServiceAccountPublicationFailed,
 	stageDeployment:      reasonDeploymentPublicationFailed,
 	stageService:         reasonServicePublicationFailed,
 }
@@ -642,8 +647,10 @@ func (r *WorkloadPublisher) resolveReferences(ctx context.Context, proxy *Worklo
 	// SA watch is metadata-only, so reads go
 	// through APIReader rather than the manager cache. A missing account
 	// blocks publication but does not delete the account; creation of the
-	// account cannot trigger a reconcile without the metadata watch.
-	if proxy.Spec.ServiceAccountName != "" {
+	// account cannot trigger a reconcile without the metadata watch. An
+	// account the workload publishes is written by Publish, so it is
+	// not looked for here.
+	if proxy.Spec.ServiceAccountName != "" && !proxy.PublishServiceAccount {
 		sa := &corev1.ServiceAccount{}
 		err := r.APIReader.Get(ctx, client.ObjectKey{
 			Namespace: proxy.Namespace,

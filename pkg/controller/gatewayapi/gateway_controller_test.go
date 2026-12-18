@@ -44,11 +44,12 @@ func published(t *testing.T, c client.Client) []client.Object {
 			t.Fatalf("get %T %s: %v", obj, key, err)
 		}
 	}
-	service := &corev1.Service{}
-	if err := c.Get(t.Context(), testWorkloadKey, service); err == nil {
-		found = append(found, service)
-	} else if !apierrors.IsNotFound(err) {
-		t.Fatalf("get service: %v", err)
+	for _, obj := range []client.Object{&corev1.Service{}, &corev1.ServiceAccount{}} {
+		if err := c.Get(t.Context(), testWorkloadKey, obj); err == nil {
+			found = append(found, obj)
+		} else if !apierrors.IsNotFound(err) {
+			t.Fatalf("get %T: %v", obj, err)
+		}
 	}
 	return found
 }
@@ -62,8 +63,8 @@ func TestReconcilePublishesAWorkloadTheGatewayOwns(t *testing.T) {
 
 	mustReconcileGateway(t, c, tr)
 
-	if got := published(t, c); len(got) != 3 {
-		t.Fatalf("published %d objects, want a configmap, a deployment and a service", len(got))
+	if got := published(t, c); len(got) != 4 {
+		t.Fatalf("published %d objects, want a configmap, a serviceaccount, a deployment and a service", len(got))
 	}
 	for _, obj := range published(t, c) {
 		owner := metav1.GetControllerOf(obj)
@@ -89,6 +90,14 @@ func TestReconcilePublishesAWorkloadTheGatewayOwns(t *testing.T) {
 	service := stored(t, c, &corev1.Service{}, testWorkloadKey)
 	if service.Spec.Type != corev1.ServiceTypeLoadBalancer {
 		t.Errorf("service type = %s, want LoadBalancer", service.Spec.Type)
+	}
+	// the pods have an identity of their own, which no other gateway shares
+	if account := deploy.Spec.Template.Spec.ServiceAccountName; account != testWorkload {
+		t.Errorf("pods run as %q, want the gateway's serviceaccount %q", account, testWorkload)
+	}
+	account := stored(t, c, &corev1.ServiceAccount{}, testWorkloadKey)
+	if account.AutomountServiceAccountToken == nil || *account.AutomountServiceAccountToken {
+		t.Errorf("automountServiceAccountToken = %v, want false", account.AutomountServiceAccountToken)
 	}
 
 	// what attach decided is reported as it said, and the rollout is awaited
@@ -268,8 +277,8 @@ func TestReconcilePrunesTheConfigMapOfAnEarlierLayout(t *testing.T) {
 	if err := c.Get(t.Context(), key, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the earlier configmap after the rollout: %v, want it gone", err)
 	}
-	if got := published(t, c); len(got) != 3 {
-		t.Errorf("published %d objects after the prune, want a configmap, a deployment and a service", len(got))
+	if got := published(t, c); len(got) != 4 {
+		t.Errorf("published %d objects after the prune, want a configmap, a serviceaccount, a deployment and a service", len(got))
 	}
 }
 
@@ -305,6 +314,35 @@ func TestReconcileRefusesANameAnotherOwnerHolds(t *testing.T) {
 		if obj.GetResourceVersion() != versions[objectKey(obj)] {
 			t.Errorf("%s was written to", objectKey(obj))
 		}
+	}
+}
+
+// the pods would run as an account of that name, whoever made it and whatever
+// it is allowed, so one the gateway does not control stops the workload
+func TestReconcileRefusesAServiceAccountAnotherOwnerHolds(t *testing.T) {
+	t.Parallel()
+
+	theirs := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: testWorkload, Namespace: testNamespace, CreationTimestamp: metav1.Unix(1, 0),
+	}}
+	c := workloadClient(t, interceptor.Funcs{}, testGateway(), theirs)
+
+	result := mustReconcileGateway(t, c, &translation{})
+
+	programmed := requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonNoResources,
+		gatewayv1.ListenerReasonPending)
+	if want := `ServiceAccount "edge-praxis" exists and has no controller`; !strings.Contains(programmed.Message, want) {
+		t.Errorf("message = %q, want it to name the holder: %s", programmed.Message, want)
+	}
+	if result.RequeueAfter != clashPoll {
+		t.Errorf("requeue after %s, want %s: no watch reports the name coming free", result.RequeueAfter, clashPoll)
+	}
+	if err := c.Get(t.Context(), testWorkloadKey, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+		t.Errorf("get deployment = %v, want none: its pods would run as the account", err)
+	}
+	if got := stored(t, c, &corev1.ServiceAccount{}, testWorkloadKey); got.ResourceVersion != theirs.ResourceVersion ||
+		len(got.OwnerReferences) != 0 {
+		t.Errorf("serviceaccount = %+v, want it left as it was", got.ObjectMeta)
 	}
 }
 
@@ -348,7 +386,7 @@ func TestReconcileTakesBackWhatADeletedGatewayLeft(t *testing.T) {
 	if got := published(t, c); len(got) != 0 {
 		t.Errorf("%d published objects outlived the gateway", len(got))
 	}
-	if writes.deletes != 3 {
+	if writes.deletes != 4 {
 		t.Errorf("sent %d deletes, want one for each published object", writes.deletes)
 	}
 	// each delete is of the object as it was read
@@ -381,8 +419,8 @@ func TestReconcileLeavesAGoingGatewaysObjectsToTheGarbageCollector(t *testing.T)
 	tr.input = nil
 	mustReconcileGateway(t, c, tr)
 
-	if got := published(t, c); len(got) != 3 {
-		t.Errorf("%d published objects left, want all three for the garbage collector", len(got))
+	if got := published(t, c); len(got) != 4 {
+		t.Errorf("%d published objects left, want all four for the garbage collector", len(got))
 	}
 	if tr.input != nil {
 		t.Error("attached a gateway on its way out")
@@ -490,7 +528,8 @@ func TestReconcileTakesBackTheOldWorkloadWhenAGatewayMovesToAnotherOfItsClasses(
 	mustReconcileGateway(t, c, tr)
 	old := types.NamespacedName{Namespace: testNamespace, Name: testWorkload + "-internal"}
 	left := []client.Object{
-		mountedConfig(t, c, old.Name), stored(t, c, &appsv1.Deployment{}, old), stored(t, c, &corev1.Service{}, old),
+		mountedConfig(t, c, old.Name), stored(t, c, &corev1.ServiceAccount{}, old), stored(t, c, &appsv1.Deployment{}, old),
+		stored(t, c, &corev1.Service{}, old),
 	}
 	earlier = stored(t, c, &appsv1.Deployment{}, client.ObjectKeyFromObject(earlier))
 
@@ -504,6 +543,7 @@ func TestReconcileTakesBackTheOldWorkloadWhenAGatewayMovesToAnotherOfItsClasses(
 
 	mountedConfig(t, c, testWorkload)
 	stored(t, c, &corev1.Service{}, testWorkloadKey)
+	stored(t, c, &corev1.ServiceAccount{}, testWorkloadKey)
 	if writes.deletes != len(left) {
 		t.Errorf("sent %d deletes, want one for each object of the old workload", writes.deletes)
 	}
@@ -646,8 +686,8 @@ func TestReconcileServesNoGatewayOfAClassItDoesNotAccept(t *testing.T) {
 	// accepted again, it is served again
 	setParameters(nil)
 	mustReconcileGateway(t, c, tr)
-	if got := published(t, c); len(got) != 3 {
-		t.Errorf("published %d objects once the class is accepted again, want 3", len(got))
+	if got := published(t, c); len(got) != 4 {
+		t.Errorf("published %d objects once the class is accepted again, want 4", len(got))
 	}
 	requireCondition(t, storedGateway(t, c).Status.Conditions, string(gatewayv1.GatewayConditionAccepted),
 		metav1.ConditionTrue, string(gatewayv1.GatewayReasonAccepted), 1)

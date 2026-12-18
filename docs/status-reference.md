@@ -257,6 +257,7 @@ Gateway API's own:
 | Reason | Meaning |
 |-|-|
 | `ConfigMapPublicationFailed`, `PolicyDocumentsPublicationFailed`, `DeploymentPublicationFailed`, `ServicePublicationFailed` | The controller failed to write that child of the Gateway's proxy and will retry, as for a [Proxy](#reason-vocabulary). The message names the stage and leaves out the API error. Children written earlier in the same attempt stay written. |
+| `ServiceAccountPublicationFailed` | The same, for the ServiceAccount the Gateway's pods run as. |
 | `CertificatePublicationFailed` | The controller failed to write the copy of a listener certificate that is in another namespace, or its record of the copies, and will retry. It is not counted in `gateway_controller_publication_failures_total`. |
 | `ConfigMapSizeLimitExceeded` | The configuration generated for the Gateway, or the policy documents it runs, exceed the ConfigMap admission limit. None of the proxy's objects is written and the previously published configuration keeps serving. |
 

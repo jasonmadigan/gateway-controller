@@ -34,6 +34,7 @@ var watchedResources = []schema.GroupResource{
 	{Group: gatewayv1.GroupName, Resource: "referencegrants"},
 	{Group: corev1.GroupName, Resource: "services"},
 	{Group: corev1.GroupName, Resource: "configmaps"},
+	{Group: corev1.GroupName, Resource: "serviceaccounts"},
 	{Group: corev1.GroupName, Resource: "namespaces"},
 	{Group: appsv1.GroupName, Resource: "deployments"},
 	{Group: discoveryv1.GroupName, Resource: "endpointslices"},

@@ -19,8 +19,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
@@ -51,6 +53,9 @@ type Workload struct {
 	// KeepRolloutRestart keeps the kubectl.kubernetes.io/restartedAt stamp kubectl rollout restart puts on the pod template when
 	// the publisher rewrites the template, so a restart rolls the pods. Off, the rewrite drops the stamp, as for a Proxy.
 	KeepRolloutRestart bool
+	// PublishServiceAccount publishes the ServiceAccount the spec names, controlled by the owner and mounting no API token, in
+	// place of requiring one that exists. An account of that name the owner does not control is never adopted.
+	PublishServiceAccount bool
 }
 
 // ListenerCertificate is one certificate a listener serves, from a same-namespace kubernetes.io/tls Secret.
@@ -67,6 +72,9 @@ func (w *Workload) Validate() []string {
 	}
 	findings := append(validateProxySpec(w.Spec), w.servicePortFindings()...)
 	findings = append(findings, w.certificateFindings()...)
+	if w.PublishServiceAccount && w.Spec.ServiceAccountName == "" {
+		findings = append(findings, "spec.serviceAccountName: required to publish the ServiceAccount")
+	}
 	return append(findings, w.extraLabelFindings()...)
 }
 
@@ -480,8 +488,8 @@ func (r *WorkloadPublisher) Render(ctx context.Context, workload *Workload) (ren
 }
 
 // ResolveReferences reports the references of the rendered workload that do not resolve: the Secrets and file sources missing
-// from the cluster or lacking a key, a ServiceAccount the spec names that does not exist, and those the render found it cannot
-// serve. It is empty when all resolve.
+// from the cluster or lacking a key, a ServiceAccount the spec names that does not exist and the workload does not publish, and
+// those the render found it cannot serve. It is empty when all resolve.
 func (r *WorkloadPublisher) ResolveReferences(ctx context.Context, workload *Workload, rendered *RenderedWorkload) []string {
 	return append(r.resolveReferences(ctx, workload, rendered.config.Projections), rendered.config.UnresolvedRefs...)
 }
@@ -496,9 +504,9 @@ func (r *WorkloadPublisher) ServiceFamilyConflict(ctx context.Context, workload 
 	return retainedFamilyConflict(workload, &existing), nil
 }
 
-// Publish writes the config ConfigMap, the policy documents ConfigMap when there are documents, and the Deployment; removes the
-// ConfigMaps of a superseded mount layout once the Deployment has rolled out; writes the Service; then with PromptConfigDelivery
-// annotates the pods. It stops at the first failure.
+// Publish writes the config ConfigMap, the policy documents ConfigMap when there are documents, with PublishServiceAccount the
+// ServiceAccount, and the Deployment; removes the ConfigMaps of a superseded mount layout once the Deployment has rolled out;
+// writes the Service; then with PromptConfigDelivery annotates the pods. It stops at the first failure.
 func (r *WorkloadPublisher) Publish(ctx context.Context, workload *Workload, rendered *RenderedWorkload) (PublishResult, error) {
 	config := rendered.config
 	// computed first, so a failed read of a certificate leaves nothing published
@@ -543,6 +551,13 @@ func (r *WorkloadPublisher) Publish(ctx context.Context, workload *Workload, ren
 		policyDocsCMName = policiesName
 	}
 
+	// written before the Deployment, so the account is there when its pods are created under it
+	if workload.PublishServiceAccount {
+		if err := r.reconcileServiceAccount(ctx, workload); err != nil {
+			return PublishResult{}, &publishError{stage: stageServiceAccount, err: fmt.Errorf("reconcile serviceaccount: %w", err)}
+		}
+	}
+
 	if err := r.reconcileDeployment(ctx, workload, startupRevision, cmName, config.Projections, policyDocsCMName,
 		rendered.primary, config.TokenProjections); err != nil {
 		return PublishResult{}, &publishError{stage: stageDeployment, err: fmt.Errorf("reconcile deployment: %w", err)}
@@ -566,6 +581,28 @@ func (r *WorkloadPublisher) Publish(ctx context.Context, workload *Workload, ren
 		}
 	}
 	return PublishResult{PrunePending: pending}, nil
+}
+
+// reconcileServiceAccount publishes the identity the pods run under. It mounts no API token: Praxis never calls the API server,
+// and a token the spec projects is a volume of its own. What others keep on the account, such as annotations and image pull
+// secrets, stays as it is.
+func (r *WorkloadPublisher) reconcileServiceAccount(ctx context.Context, workload *Workload) error {
+	desired := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: workload.Spec.ServiceAccountName, Namespace: workload.Namespace},
+	}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, desired, func() error {
+		if err := ensureControlledBy(desired, workload, schema.GroupResource{Group: "", Resource: "serviceaccounts"}); err != nil {
+			return err
+		}
+		if err := controllerutil.SetControllerReference(workload.Owner, desired, r.Scheme); err != nil {
+			return err
+		}
+		workload.addExtraLabels(desired)
+		setManagedByLabel(desired)
+		desired.AutomountServiceAccountToken = new(false)
+		return nil
+	})
+	return err
 }
 
 // progressDeadlineExceeded is what a status message says of a rollout that stalled.

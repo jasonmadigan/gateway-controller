@@ -68,6 +68,12 @@ func TestReconcileReportsAFailedChildWrite(t *testing.T) {
 				field.ErrorList{field.Invalid(field.NewPath("spec", "ports"), 8080, "is taken")}),
 			reason: "ServicePublicationFailed", stage: "service",
 		},
+		{
+			name:    "the serviceaccount, timed out",
+			child:   &corev1.ServiceAccount{},
+			refusal: apierrors.NewTimeoutError("the write timed out", 1),
+			reason:  "ServiceAccountPublicationFailed", stage: "serviceaccount",
+		},
 	}
 
 	for _, tt := range tests {

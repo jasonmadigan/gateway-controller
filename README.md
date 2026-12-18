@@ -181,6 +181,36 @@ Deployment's, and so does a change to its infrastructure labels or
 annotations, which the pods carry. A `Proxy` keeps the
 [reload matrix](docs/operations.md#configuration-changes-the-reload-matrix).
 
+A listener's request filters (`spec.listeners[].filters.requests`, in the
+experimental channel of Gateway API v1.7.0) can name a `Policy` in the
+Gateway's namespace, as an `ExtensionRef` of group `praxis.io` and kind
+`Policy`. Every request to the listener passes the Policies it names, in
+order, before it is routed, and one that answers a request ends it there. A
+Policy's document, and the files it reads from Secrets and ConfigMaps, reach
+the pods as a `Proxy`'s do. A change to the document needs no restart and
+takes effect when the kubelet next syncs the ConfigMap, which status does not
+wait for; naming another Policy, or one fewer, rolls the pods.
+
+A listener is served with every filter it asks for or not at all, and one
+that is not served keeps its hostname: a less specific listener on its port
+answers 404 there. `ResolvedRefs=False` with `InvalidListenerFilterRef` is
+for a filter that names a Policy that does not exist, anything but a
+`Policy`, a Policy that cannot be run (its document does not render, or a
+Secret or ConfigMap it reads is missing) or one that reads a service account
+token, which a Gateway's pods are not given. What a Policy reads is not
+watched: it is read again every minute while the listener is served, and
+every 5 seconds while something is missing. `Accepted=False` with
+`UnsupportedValue` is for an `ExternalAuth` filter, and for listeners that
+ask for filters on a port where another valid listener, served or not, does
+not ask for the same ones: Praxis takes no condition on a policy filter, so
+a port's filters run on every request to it. While a new config cannot be
+published at all, the last one goes on serving, with the filters it had, and
+the Gateway is not `Programmed`. A Policy's status lists the `Proxy` objects
+that use it, not the Gateways. Nothing stops a Policy changing the `Host`
+header, which Gateway API forbids a request filter to do, and
+`GatewayListenerFilters` is not among the supported features, as Gateway API
+has no conformance tests for it yet.
+
 The controller is built against the Gateway API version in `go.mod`. Newer
 CRDs can give an object fields that version does not have, and such an object
 is refused rather than acted on in part, with a message naming the fields: a
@@ -188,7 +218,8 @@ GatewayClass is not accepted (`UnsupportedVersion`) and none of its Gateways
 are served, a Gateway gets `Accepted=False` and is not served, and an
 HTTPRoute is not attached and gets `Accepted=False` (`UnsupportedValue`) on
 its parent. A ReferenceGrant with such a field grants nothing, which the
-manager logs. Fields under `status` and `metadata` are not counted.
+manager logs. Fields under `status` and `metadata` are not counted, and a
+listener's request filters are read although that version does not have them.
 
 The default install leaves the layer off and grants no Gateway API permissions.
 `config/gateway-api` is the default install plus the layer's ClusterRole and
@@ -202,6 +233,7 @@ service account may change only the `praxis.io/config-revision`,
 only on pods labelled `app.kubernetes.io/managed-by=gateway-controller`. The
 policy, and the sleep that keeps a stopping pod accepting, need Kubernetes 1.30
 or newer. Install the Gateway API CRDs first: standard channel, v1.5 or newer.
+Listener request filters need the experimental channel of v1.7.0.
 
 A pod mounts only Secrets of its own namespace, so a listener certificate
 that a ReferenceGrant lets a Gateway take from another namespace is copied

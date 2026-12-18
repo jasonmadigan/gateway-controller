@@ -44,6 +44,9 @@ help: ## Display this help.
 # this layer runs, which makes config/rbac/role.yaml the reference copy of
 # the praxis core role: a change to its RBAC markers shows up there for
 # review before it can reach a consumer.
+#
+# the gatewayapi role is opt-in: config/rbac leaves it out, and only the
+# config/gateway-api overlay installs it.
 .PHONY: manifests
 manifests: controller-gen ## Generate CRD and RBAC manifests.
 	$(CONTROLLER_GEN) crd paths="./api/..." output:crd:artifacts:config=config/crd/bases

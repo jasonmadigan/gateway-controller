@@ -199,6 +199,11 @@ healthy chain. A watcher that fails at startup never recovers until the pod
 restarts; a polling fallback for that failure belongs to the Praxis runtime,
 not this controller.
 
+## Conformance (`./conformance`)
+
+The upstream Gateway API conformance suite, run on demand from its own Go
+module. It gates no PR. See [conformance/README.md](conformance/README.md).
+
 ## Test Execution
 
 ```bash

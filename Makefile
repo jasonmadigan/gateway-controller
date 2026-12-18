@@ -225,6 +225,22 @@ kind-down: kind ## Delete the kind cluster.
 kind-down-ipv6: kind ## Delete the IPv6-primary kind cluster.
 	$(MAKE) kind-down KIND_CLUSTER_NAME=$(KIND_CLUSTER_NAME_IPV6)
 
+.PHONY: conformance-up
+conformance-up: ## Create the Gateway API conformance cluster.
+	$(MAKE) -C test/conformance up
+
+.PHONY: conformance-deploy
+conformance-deploy: ## Build and deploy the manager into the conformance cluster.
+	$(MAKE) -C test/conformance deploy
+
+.PHONY: conformance-run
+conformance-run: ## Run the Gateway API conformance suite.
+	$(MAKE) -C test/conformance run
+
+.PHONY: conformance-down
+conformance-down: ## Delete the conformance cluster.
+	$(MAKE) -C test/conformance down
+
 ##@ Build
 
 .PHONY: build

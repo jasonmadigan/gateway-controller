@@ -128,7 +128,10 @@ network_claims() {
 
     # shellcheck disable=SC2086 # one argument per id
     while IFS='|' read -r name cluster ip; do
-        [ -z "${ip}" ] || echo "$(ip_to_int "${ip}") $(ip_to_int "${ip}") container ${name#/} ${ip}"
+        # a stopped container has none, which docker may print as "invalid IP"
+        case "${ip}" in
+            *.*.*.*) echo "$(ip_to_int "${ip}") $(ip_to_int "${ip}") container ${name#/} ${ip}" ;;
+        esac
         if [ -n "${cluster}" ] && [ "${cluster}" != "${CONFORMANCE_CLUSTER_NAME}" ]; then
             case "${clusters}" in
                 *" ${cluster} "*) ;;

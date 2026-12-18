@@ -5,6 +5,7 @@ package compile
 
 import (
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 )
 
 // Options are the settings a Gateway's workload takes from outside the Gateway.
@@ -19,6 +20,9 @@ type Output struct {
 	Spec *praxisv1alpha1.ProxySpec
 	// Listeners holds, by Praxis listener name, what Spec cannot express.
 	Listeners map[string]ListenerExtras
+	// Unserved lists the rules left out of Spec because Praxis cannot serve
+	// them as Gateway API defines them.
+	Unserved []Unserved
 }
 
 // ListenerExtras is what a Praxis listener needs beyond its entry in Spec.
@@ -26,4 +30,13 @@ type ListenerExtras struct {
 	// ServicePort is the Gateway listener port. The listener in Spec carries
 	// the container port, which differs when the Gateway port is privileged.
 	ServicePort int32
+}
+
+// Unserved is a rule that was left out, and why.
+type Unserved struct {
+	// Listener is the Gateway listener the rule was attached to.
+	Listener string
+	Source   ir.RuleSource
+	// Message says what Praxis cannot do, for the route's status.
+	Message string
 }

@@ -52,6 +52,15 @@ func deref[T any](field *T, fallback T) T {
 	return *field
 }
 
+// orDefault reads an optional field whose empty value means unset.
+func orDefault[T comparable](field *T, fallback T) T {
+	var zero T
+	if field == nil || *field == zero {
+		return fallback
+	}
+	return *field
+}
+
 // listed names listeners in a message.
 func listed(names []string) string {
 	if len(names) == 1 {

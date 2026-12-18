@@ -20,7 +20,7 @@ type Options struct {
 }
 
 func AddToScheme(scheme *runtime.Scheme) error {
-	// v1 carries every kind the layer uses: gatewayclass and gateway
+	// v1 carries every kind the layer uses: gatewayclass, gateway and httproute
 	return gatewayv1.Install(scheme)
 }
 
@@ -41,8 +41,9 @@ func AddToManager(mgr ctrl.Manager, opts Options) error {
 		Scheme:     mgr.GetScheme(),
 		ProxyImage: opts.ProxyImage,
 		translator: translator{
-			Attach:  attach.Attach,
-			Compile: compile.Compile,
+			Attach:       attach.Attach,
+			MarkUnserved: (*attach.Output).MarkUnserved,
+			Compile:      compile.Compile,
 		},
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup gateway controller: %w", err)

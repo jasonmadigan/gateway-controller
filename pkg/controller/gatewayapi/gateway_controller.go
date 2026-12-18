@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -20,6 +22,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
@@ -31,8 +34,9 @@ import (
 // translator is the steps that turn what a reconcile gathers into what it
 // publishes and reports. tests set their own.
 type translator struct {
-	Attach  func(*attach.Input) (*attach.Output, error)
-	Compile func(*ir.Gateway, compile.Options) (*compile.Output, error)
+	Attach       func(*attach.Input) (*attach.Output, error)
+	MarkUnserved func(attached *attach.Output, listener string, rule ir.RuleSource, message string)
+	Compile      func(*ir.Gateway, compile.Options) (*compile.Output, error)
 }
 
 type GatewayReconciler struct {
@@ -42,6 +46,9 @@ type GatewayReconciler struct {
 	ProxyImage string
 	translator
 
+	// services, endpointslices and namespaces across the cluster, from the
+	// layer's own cache
+	backends client.Reader
 	// the manager's cache, which holds the gateway api kinds, raw, and what
 	// the layer published
 	cache client.Reader
@@ -49,11 +56,13 @@ type GatewayReconciler struct {
 	live client.Reader
 }
 
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/status,verbs=patch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;httproutes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/status;httproutes/status,verbs=patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	return requeueConflicts(r.reconcile(ctx, req))
@@ -85,9 +94,14 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	// a gateway on its way out is not published again, and what it published
 	// is the garbage collector's to remove as the deletion asks: an orphaning
-	// one keeps it.
-	if !gateway.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+	// one keeps it. one whose namespace is being deleted is on its way out
+	// too, and nothing can be created there.
+	going, err := r.going(ctx, gateway)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if going {
+		return ctrl.Result{}, r.writeRouteStatuses(ctx, req.NamespacedName, nil, nil)
 	}
 	// a class the controller does not accept is not served, as if the gateway
 	// had left it, but the gateway is still told why
@@ -104,7 +118,11 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		)
 	}
 
-	attached, err := r.Attach(&attach.Input{Gateway: gateway})
+	found, err := r.gather(ctx, gateway)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	attached, err := r.Attach(found.Input)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("attach: %w", err)
 	}
@@ -129,7 +147,8 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	original := gateway.DeepCopy()
 	setGatewayStatus(gateway, attached, outcome.condition(), addresses, outcome.unserved)
-	if err := errors.Join(r.patchGatewayStatus(ctx, original, gateway), outcome.err); err != nil {
+	routesErr := r.writeRouteStatuses(ctx, req.NamespacedName, found.routes, attached.Routes)
+	if err := errors.Join(r.patchGatewayStatus(ctx, original, gateway), routesErr, outcome.err); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -155,11 +174,24 @@ func (r *GatewayReconciler) class(ctx context.Context, gateway *gatewayv1.Gatewa
 	return class, nil
 }
 
+// going reports a gateway being deleted, itself or with its namespace.
+func (r *GatewayReconciler) going(ctx context.Context, gateway *gatewayv1.Gateway) (bool, error) {
+	if !gateway.DeletionTimestamp.IsZero() {
+		return true, nil
+	}
+	var namespace corev1.Namespace
+	found, err := get(ctx, r.backends, types.NamespacedName{Name: gateway.Namespace}, &namespace)
+	return found && !namespace.DeletionTimestamp.IsZero(), err
+}
+
 // release takes back what the controller wrote for a gateway that is gone or
-// of another class: the objects it
+// of another class: its parent statuses on routes and the objects it
 // published. for any other gateway there is nothing to find.
 func (r *GatewayReconciler) release(ctx context.Context, gateway types.NamespacedName) error {
-	return r.unpublish(ctx, gateway, nil)
+	return errors.Join(
+		r.writeRouteStatuses(ctx, gateway, nil, nil),
+		r.unpublish(ctx, gateway, nil),
+	)
 }
 
 // publisher runs the workload publisher on the reconciler's client, with
@@ -169,15 +201,19 @@ func (r *GatewayReconciler) publisher() *praxis.WorkloadPublisher {
 }
 
 func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.Attach == nil || r.Compile == nil {
+	if r.Attach == nil || r.MarkUnserved == nil || r.Compile == nil {
 		return errors.New("the gateway controller needs every step of its translator")
 	}
 
 	ctx := context.Background()
-	if err := setupIndexes(ctx, mgr.GetFieldIndexer()); err != nil {
+	backends, err := newBackendCache(ctx, mgr)
+	if err != nil {
 		return err
 	}
-	r.cache, r.live = mgr.GetCache(), mgr.GetAPIReader()
+	if err := setupIndexes(ctx, mgr.GetFieldIndexer(), backends); err != nil {
+		return err
+	}
+	r.backends, r.cache, r.live = backends, mgr.GetCache(), mgr.GetAPIReader()
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(raw(gatewayKind)).
@@ -186,6 +222,13 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Watches(raw(gatewayClassKind), handler.EnqueueRequestsFromMapFunc(r.gatewaysOfClass),
 			builder.WithPredicates(classChanges())).
+		Watches(raw(httpRouteKind), handler.EnqueueRequestsFromMapFunc(r.gatewaysOfRoute)).
+		WatchesRawSource(source.Kind(backends, &corev1.Service{},
+			handler.TypedEnqueueRequestsFromMapFunc(r.gatewaysOfService))).
+		WatchesRawSource(source.Kind(backends, &discoveryv1.EndpointSlice{},
+			handler.TypedEnqueueRequestsFromMapFunc(r.gatewaysOfSlice))).
+		WatchesRawSource(source.Kind(backends, &corev1.Namespace{},
+			handler.TypedEnqueueRequestsFromMapFunc(r.gatewaysOfNamespace), namespaceLabelsChange())).
 		Named("gateway").
 		Complete(r)
 }
@@ -225,6 +268,19 @@ func classChanges() predicate.Predicate {
 	}
 }
 
+// namespaceLabelsChange passes a namespace when it appears or its labels
+// change, which is all a listener's namespace selector reads.
+func namespaceLabelsChange() predicate.TypedPredicate[*corev1.Namespace] {
+	return predicate.TypedFuncs[*corev1.Namespace]{
+		CreateFunc: func(event.TypedCreateEvent[*corev1.Namespace]) bool { return true },
+		UpdateFunc: func(e event.TypedUpdateEvent[*corev1.Namespace]) bool {
+			return !maps.Equal(e.ObjectOld.Labels, e.ObjectNew.Labels)
+		},
+		DeleteFunc:  func(event.TypedDeleteEvent[*corev1.Namespace]) bool { return false },
+		GenericFunc: func(event.TypedGenericEvent[*corev1.Namespace]) bool { return false },
+	}
+}
+
 func (r *GatewayReconciler) gatewaysOfClass(ctx context.Context, obj client.Object) []reconcile.Request {
 	gateways := rawList(gatewayKind)
 	if err := r.cache.List(ctx, gateways, client.MatchingFields{indexGatewayClass: obj.GetName()}); err != nil {
@@ -236,6 +292,53 @@ func (r *GatewayReconciler) gatewaysOfClass(ctx context.Context, obj client.Obje
 		names = append(names, client.ObjectKeyFromObject(&gateways.Items[i]))
 	}
 	return requestsFor(names)
+}
+
+// gatewaysOfRoute maps a route to the gateways its parentRefs name and to
+// those this controller wrote a status for, which a parentRef that has gone
+// leaves behind.
+func (r *GatewayReconciler) gatewaysOfRoute(_ context.Context, obj client.Object) []reconcile.Request {
+	route, ok := decodeLoose[gatewayv1.HTTPRoute](obj)
+	if !ok {
+		return nil
+	}
+	return requestsFor(append(routeGateways(route), routeStatusGateways(route)...))
+}
+
+func (r *GatewayReconciler) gatewaysOfService(ctx context.Context, service *corev1.Service) []reconcile.Request {
+	return r.gatewaysOfBackend(ctx, client.ObjectKeyFromObject(service))
+}
+
+func (r *GatewayReconciler) gatewaysOfSlice(ctx context.Context, endpoints *discoveryv1.EndpointSlice) []reconcile.Request {
+	service := endpoints.Labels[discoveryv1.LabelServiceName]
+	if service == "" {
+		return nil
+	}
+	return r.gatewaysOfBackend(ctx, types.NamespacedName{Namespace: endpoints.Namespace, Name: service})
+}
+
+// gatewaysOfBackend maps a service to the gateways whose routes name it.
+func (r *GatewayReconciler) gatewaysOfBackend(ctx context.Context, service types.NamespacedName) []reconcile.Request {
+	return requestsFor(r.routeParents(ctx, client.MatchingFields{indexRouteBackends: service.String()}))
+}
+
+// gatewaysOfNamespace maps a namespace to the gateways its routes name.
+func (r *GatewayReconciler) gatewaysOfNamespace(ctx context.Context, namespace *corev1.Namespace) []reconcile.Request {
+	return requestsFor(r.routeParents(ctx, client.InNamespace(namespace.Name)))
+}
+
+// routeParents returns the gateways named by the listed routes.
+func (r *GatewayReconciler) routeParents(ctx context.Context, opts ...client.ListOption) []types.NamespacedName {
+	routes, err := listLoose[gatewayv1.HTTPRoute](ctx, r.cache, httpRouteKind, opts...)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "list httproutes to find their gateways")
+		return nil
+	}
+	var gateways []types.NamespacedName
+	for _, route := range routes {
+		gateways = append(gateways, routeGateways(route)...)
+	}
+	return gateways
 }
 
 // requestsFor returns one request for each gateway named.

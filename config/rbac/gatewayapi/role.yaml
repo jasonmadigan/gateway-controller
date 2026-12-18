@@ -17,6 +17,14 @@ rules:
   - update
   - watch
 - apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - apps
   resources:
   - deployments
@@ -34,10 +42,19 @@ rules:
   verbs:
   - create
 - apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - gateway.networking.k8s.io
   resources:
   - gatewayclasses
   - gateways
+  - httproutes
   verbs:
   - get
   - list
@@ -47,6 +64,7 @@ rules:
   resources:
   - gatewayclasses/status
   - gateways/status
+  - httproutes/status
   verbs:
   - patch
 - apiGroups:

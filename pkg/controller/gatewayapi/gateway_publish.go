@@ -87,11 +87,14 @@ func (r *GatewayReconciler) program(ctx context.Context, gateway *gatewayv1.Gate
 	compiled, err := r.Compile(attached.Gateway, compile.Options{Image: r.ProxyImage})
 	if err != nil {
 		// compile is pure, so a retry would fail the same way: the next
-		// change to the gateway is what brings another pass
+		// change to the gateway or its routes is what brings another pass
 		logf.FromContext(ctx).Error(err, "compile gateway")
 		outcome := invalid("The proxy configuration could not be generated: " + err.Error())
 		outcome.unserved = unservedListeners(attached, nil)
 		return outcome, nil
+	}
+	for _, rule := range compiled.Unserved {
+		r.MarkUnserved(attached, rule.Listener, rule.Source, rule.Message)
 	}
 
 	outcome, err := r.publishCompiled(ctx, gateway, attached, compiled)

@@ -33,7 +33,7 @@ func TestAddToSchemeRegistersTheLayerKinds(t *testing.T) {
 	scheme := testScheme(t)
 
 	groupVersion := schema.GroupVersion(gatewayv1.GroupVersion)
-	for _, kind := range []string{"GatewayClass", "Gateway"} {
+	for _, kind := range []string{"GatewayClass", "Gateway", "HTTPRoute"} {
 		if gvk := groupVersion.WithKind(kind); !scheme.Recognizes(gvk) {
 			t.Errorf("scheme does not recognise %s", gvk)
 		}

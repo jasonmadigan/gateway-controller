@@ -13,7 +13,12 @@ import (
 // an extended feature is listed only once the v1.7.0 suite passes its tests.
 var supportedFeatures = []features.FeatureName{
 	features.SupportGateway,
+	features.SupportGatewayHTTPListenerIsolation,
 	features.SupportGatewayPort8080,
+	features.SupportHTTPRoute,
+	features.SupportHTTPRouteMethodMatching,
+	features.SupportHTTPRouteNamedRouteRule,
+	features.SupportHTTPRouteParentRefPort,
 }
 
 func SupportedFeatures() []features.FeatureName {

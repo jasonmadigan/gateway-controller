@@ -1,6 +1,8 @@
 package gatewayapi
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
@@ -164,7 +168,7 @@ func TestSetGatewayStatus(t *testing.T) {
 		Conditions: []metav1.Condition{condition(string(gatewayv1.GatewayConditionAccepted), metav1.ConditionTrue,
 			string(gatewayv1.GatewayReasonListenersNotValid))},
 		Listeners: []gatewayv1.ListenerStatus{
-			{Name: "http", Conditions: []metav1.Condition{accepted}},
+			{Name: "http", AttachedRoutes: 2, Conditions: []metav1.Condition{accepted}},
 			{Name: "https", Conditions: []metav1.Condition{condition(string(gatewayv1.ListenerConditionResolvedRefs),
 				metav1.ConditionFalse, string(gatewayv1.ListenerReasonInvalidCertificateRef))}},
 		},
@@ -188,6 +192,9 @@ func TestSetGatewayStatus(t *testing.T) {
 	listeners := gateway.Status.Listeners
 	if len(listeners) != 2 || listeners[0].Name != "http" || listeners[1].Name != "https" {
 		t.Fatalf("listeners = %+v, want http and https", listeners)
+	}
+	if listeners[0].AttachedRoutes != 2 {
+		t.Errorf("attachedRoutes = %d, want 2", listeners[0].AttachedRoutes)
 	}
 	requireCondition(t, listeners[0].Conditions, string(gatewayv1.ListenerConditionProgrammed), metav1.ConditionTrue,
 		string(gatewayv1.ListenerReasonProgrammed), 3)
@@ -375,5 +382,118 @@ func TestSetRefusedStatus(t *testing.T) {
 	}
 	if meta.FindStatusCondition(listeners[0].Conditions, theirs().Type) == nil {
 		t.Error("dropped another writer's listener condition")
+	}
+}
+
+func TestMergeParents(t *testing.T) {
+	t.Parallel()
+
+	section := func(name string) gatewayv1.ParentReference {
+		ref := parentRef("edge")
+		ref.SectionName = new(gatewayv1.SectionName(name))
+		return ref
+	}
+	entry := func(ref gatewayv1.ParentReference, controller gatewayv1.GatewayController, reason string) gatewayv1.RouteParentStatus {
+		accepted := condition(string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, reason)
+		accepted.ObservedGeneration, accepted.LastTransitionTime = 1, metav1.Unix(0, 0)
+		return gatewayv1.RouteParentStatus{ParentRef: ref, ControllerName: controller, Conditions: []metav1.Condition{accepted}}
+	}
+	foreign := entry(section("http"), otherController, "Theirs")
+	otherGateway := entry(parentRef("other"), ControllerName, "Accepted")
+	route := testRoute("app")
+	route.Generation = 2
+	route.Status.Parents = []gatewayv1.RouteParentStatus{
+		entry(section("http"), ControllerName, "Accepted"),
+		foreign,
+		entry(section("gone"), ControllerName, "Accepted"),
+		otherGateway,
+	}
+	desired := []gatewayv1.RouteParentStatus{
+		{ParentRef: section("https"), Conditions: []metav1.Condition{
+			condition(string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, "Accepted")}},
+		{ParentRef: section("http"), Conditions: []metav1.Condition{
+			condition(string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, "Accepted")}},
+	}
+
+	entries := mergeParents(route, testGatewayKey, desired)
+	merged := parentStatuses(entries)
+
+	// replaced in place, the others kept as found, the new one appended and
+	// the one no longer desired dropped
+	if len(merged) != 4 {
+		t.Fatalf("merged = %+v, want four entries", merged)
+	}
+	// a kept entry says where it was found, for the write to keep it whole
+	found := make([]int, 0, len(entries))
+	for _, entry := range entries {
+		found = append(found, entry.found)
+	}
+	if !slices.Equal(found, []int{-1, 1, 3, -1}) {
+		t.Errorf("found at %v, want the kept entries where they were and the rest marked as this controller's", found)
+	}
+	if !equality.Semantic.DeepEqual(merged[0].ParentRef, section("http")) || merged[0].ControllerName != ControllerName {
+		t.Errorf("first entry = %+v, want this controller's for http, in place", merged[0])
+	}
+	accepted := requireCondition(t, merged[0].Conditions, string(gatewayv1.RouteConditionAccepted),
+		metav1.ConditionTrue, "Accepted", 2)
+	if !accepted.LastTransitionTime.Equal(new(metav1.Unix(0, 0))) {
+		t.Errorf("http Accepted moved at %s without changing status", accepted.LastTransitionTime)
+	}
+	if !equality.Semantic.DeepEqual(merged[1], foreign) || !equality.Semantic.DeepEqual(merged[2], otherGateway) {
+		t.Errorf("kept entries = %+v, want them as found", merged[1:3])
+	}
+	if !equality.Semantic.DeepEqual(merged[3].ParentRef, section("https")) || merged[3].ControllerName != ControllerName {
+		t.Errorf("last entry = %+v, want this controller's new one for https", merged[3])
+	}
+
+	// with nothing desired, a route keeps an empty list rather than none
+	empty := testRoute("empty")
+	if got := parentStatuses(mergeParents(empty, testGatewayKey, nil)); got == nil {
+		t.Error("parentStatuses() = nil, which a merge patch drops")
+	}
+}
+
+// the parent entries of other writers are written back as read, keeping what
+// the controller's types do not know of them
+func TestRouteStatusKeepsWhatOtherWritersReportedRaw(t *testing.T) {
+	t.Parallel()
+
+	route := testRoute(testRouteName, parentRef("edge"))
+	route.Status.Parents = []gatewayv1.RouteParentStatus{{
+		ParentRef: parentRef("theirs"), ControllerName: otherController, Conditions: []metav1.Condition{theirs()},
+	}}
+	funcs := servedNewer(httpRouteKind, routeKey(testRouteName), func(obj map[string]any) {
+		setField(t, obj, "status.parents[0].extension", "kept")
+	})
+	var payload []byte
+	funcs.SubResourcePatch = func(ctx context.Context, c client.Client, subResourceName string, obj client.Object,
+		patch client.Patch, opts ...client.SubResourcePatchOption,
+	) error {
+		if _, isRaw := obj.(*unstructured.Unstructured); isRaw && obj.GetName() == testRouteName {
+			data, err := patch.Data(obj)
+			if err != nil {
+				return err
+			}
+			payload = data
+		}
+		return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+	}
+	c := workloadClient(t, funcs, testGateway(), route)
+	mustReconcileGateway(t, c, &translation{})
+
+	var written struct {
+		Status struct {
+			Parents []map[string]any `json:"parents"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(payload, &written); err != nil {
+		t.Fatalf("read the route status patch %s: %v", payload, err)
+	}
+	parents := written.Status.Parents
+	if len(parents) != 2 || parents[0]["controllerName"] != otherController || parents[1]["controllerName"] != ControllerName {
+		t.Fatalf("patched parents = %v, want the other writer's entry first and this controller's after", parents)
+	}
+	if parents[0]["extension"] != "kept" {
+		t.Errorf("the other writer's entry = %v, want what the controller does not know of it kept", parents[0])
 	}
 }

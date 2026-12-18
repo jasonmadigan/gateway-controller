@@ -1,6 +1,7 @@
 package gatewayapi
 
 import (
+	"context"
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -18,6 +19,7 @@ import (
 var (
 	gatewayClassKind = schema.GroupVersion(gatewayv1.GroupVersion).WithKind("GatewayClass")
 	gatewayKind      = schema.GroupVersion(gatewayv1.GroupVersion).WithKind(kindGateway)
+	httpRouteKind    = schema.GroupVersion(gatewayv1.GroupVersion).WithKind(kindHTTPRoute)
 )
 
 // raw returns an empty object of the kind, to read one into.
@@ -73,4 +75,23 @@ func rawIndexer[T any, PT interface {
 		}
 		return keys(decoded)
 	}
+}
+
+// listLoose lists raw objects of the kind and reads each as the layer's type,
+// for what decides only which objects to look at.
+func listLoose[T any, PT interface {
+	*T
+	client.Object
+}](ctx context.Context, reader client.Reader, kind schema.GroupVersionKind, opts ...client.ListOption) ([]PT, error) {
+	list := rawList(kind)
+	if err := reader.List(ctx, list, opts...); err != nil {
+		return nil, err
+	}
+	decoded := make([]PT, 0, len(list.Items))
+	for i := range list.Items {
+		if typed, ok := decodeLoose[T, PT](&list.Items[i]); ok {
+			decoded = append(decoded, typed)
+		}
+	}
+	return decoded, nil
 }

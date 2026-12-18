@@ -9,6 +9,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -31,6 +32,7 @@ import (
 
 const (
 	testNamespace = "infra"
+	testRouteName = "app"
 	testImage     = "registry.example/praxis:1"
 	// what the test gateway publishes under: <gateway>-<class>
 	testWorkload = "edge-praxis"
@@ -105,6 +107,21 @@ func testGateway(mutate ...func(*gatewayv1.Gateway)) *gatewayv1.Gateway {
 	return gateway
 }
 
+// testRoute is a route in the gateway's namespace whose parentRefs name the
+// gateways given.
+func testRoute(name string, parents ...gatewayv1.ParentReference) *gatewayv1.HTTPRoute {
+	return &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Generation: 1},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: parents},
+		},
+	}
+}
+
+func parentRef(name string) gatewayv1.ParentReference {
+	return gatewayv1.ParentReference{Name: gatewayv1.ObjectName(name)}
+}
+
 func condition(conditionType string, status metav1.ConditionStatus, reason string) metav1.Condition {
 	return metav1.Condition{Type: conditionType, Status: status, Reason: reason, Message: reason}
 }
@@ -122,7 +139,7 @@ func theirs() metav1.Condition {
 }
 
 // translation is a translator whose outcomes a test sets. left alone it
-// accepts the gateway and its listeners, and
+// accepts the gateway, its listeners and every parentRef that names it, and
 // compiles one listener on port 8080.
 type translation struct {
 	// what attach was given on its last call
@@ -131,12 +148,14 @@ type translation struct {
 	attached func(*attach.Output)
 	// replaces what compile returns
 	compiled *compile.Output
+	// the calls made to MarkUnserved
+	unserved []compile.Unserved
 	// returned by the step of that name
 	attachErr, compileErr error
 }
 
 func (tr *translation) steps() translator {
-	return translator{Attach: tr.attach, Compile: tr.compile}
+	return translator{Attach: tr.attach, MarkUnserved: tr.markUnserved, Compile: tr.compile}
 }
 
 func (tr *translation) attach(input *attach.Input) (*attach.Output, error) {
@@ -159,7 +178,8 @@ func (tr *translation) attach(input *attach.Input) (*attach.Output, error) {
 			Listeners: []ir.Listener{{Name: string(listener.Name)}},
 		})
 		out.Listeners = append(out.Listeners, gatewayv1.ListenerStatus{
-			Name: listener.Name,
+			Name:           listener.Name,
+			AttachedRoutes: int32(len(input.Routes)), //nolint:gosec // a handful of routes
 			Conditions: []metav1.Condition{
 				condition(string(gatewayv1.ListenerConditionAccepted), metav1.ConditionTrue,
 					string(gatewayv1.ListenerReasonAccepted)),
@@ -168,10 +188,45 @@ func (tr *translation) attach(input *attach.Input) (*attach.Output, error) {
 			},
 		})
 	}
+	for _, route := range input.Routes {
+		status := attach.RouteStatus{Namespace: route.Namespace, Name: route.Name}
+		for _, ref := range route.Spec.ParentRefs {
+			if named, ok := parentGateway(route.Namespace, ref); !ok || named != client.ObjectKeyFromObject(gateway) {
+				continue
+			}
+			status.Parents = append(status.Parents, gatewayv1.RouteParentStatus{
+				ParentRef:      ref,
+				ControllerName: gatewayv1.GatewayController(input.ControllerName),
+				Conditions: []metav1.Condition{condition(string(gatewayv1.RouteConditionAccepted),
+					metav1.ConditionTrue, string(gatewayv1.RouteReasonAccepted))},
+			})
+		}
+		out.Routes = append(out.Routes, status)
+	}
 	if tr.attached != nil {
 		tr.attached(out)
 	}
 	return out, nil
+}
+
+// markUnserved records the call and, as the real one does, reports the rule
+// on its route's parent statuses.
+func (tr *translation) markUnserved(attached *attach.Output, listener string, rule ir.RuleSource, message string) {
+	tr.unserved = append(tr.unserved, compile.Unserved{Listener: listener, Source: rule, Message: message})
+	for i := range attached.Routes {
+		route := &attached.Routes[i]
+		if route.Namespace != rule.Namespace || route.Name != rule.Name {
+			continue
+		}
+		for j := range route.Parents {
+			meta.SetStatusCondition(&route.Parents[j].Conditions, metav1.Condition{
+				Type:    string(gatewayv1.RouteConditionResolvedRefs),
+				Status:  metav1.ConditionFalse,
+				Reason:  string(gatewayv1.RouteReasonUnsupportedValue),
+				Message: message,
+			})
+		}
+	}
 }
 
 func (tr *translation) compile(gateway *ir.Gateway, opts compile.Options) (*compile.Output, error) {
@@ -272,11 +327,15 @@ func workloadClient(t *testing.T, funcs interceptor.Funcs, objects ...client.Obj
 
 	return fake.NewClientBuilder().
 		WithScheme(workloadScheme(t)).
-		WithStatusSubresource(&gatewayv1.Gateway{}, &appsv1.Deployment{}, &corev1.Service{}).
+		WithStatusSubresource(&gatewayv1.Gateway{}, &gatewayv1.HTTPRoute{}, &appsv1.Deployment{}, &corev1.Service{}).
+		WithIndex(raw(httpRouteKind), indexRouteParents, routeParentKeys).
+		WithIndex(raw(httpRouteKind), indexRouteStatuses, routeStatusKeys).
+		WithIndex(raw(httpRouteKind), indexRouteBackends, routeBackendKeys).
 		WithIndex(raw(gatewayKind), indexGatewayClass, gatewayClassKeys).
 		WithIndex(&corev1.ConfigMap{}, indexOwnerGateway, ownerGatewayKeys).
 		WithIndex(&appsv1.Deployment{}, indexOwnerGateway, ownerGatewayKeys).
 		WithIndex(&corev1.Service{}, indexOwnerGateway, ownerGatewayKeys).
+		WithIndex(&discoveryv1.EndpointSlice{}, indexSliceService, sliceServiceKeys).
 		WithObjects(testClass(ControllerName)).
 		WithObjects(objects...).
 		WithInterceptorFuncs(funcs).
@@ -291,6 +350,7 @@ func gatewayReconciler(t *testing.T, c client.Client, tr *translation) *GatewayR
 		Scheme:     c.Scheme(),
 		ProxyImage: testImage,
 		translator: tr.steps(),
+		backends:   c,
 		cache:      readsChecked{Client: c, t: t, cache: true},
 		live:       c,
 	}
@@ -353,6 +413,8 @@ func asRaw(t *testing.T, obj client.Object) *unstructured.Unstructured {
 		kind = gatewayClassKind
 	case *gatewayv1.Gateway:
 		kind = gatewayKind
+	case *gatewayv1.HTTPRoute:
+		kind = httpRouteKind
 	default:
 		t.Fatalf("asRaw(%T): not a kind the layer reads raw", obj)
 	}
@@ -363,6 +425,39 @@ func asRaw(t *testing.T, obj client.Object) *unstructured.Unstructured {
 	rawObj := &unstructured.Unstructured{Object: content}
 	rawObj.SetGroupVersionKind(kind)
 	return rawObj
+}
+
+// servedNewer has the fake apiserver serve one object as a CRD newer than the
+// layer's types would, with what extend adds to it raw. the fake client keeps
+// objects typed, so it cannot store such fields itself.
+func servedNewer(kind schema.GroupVersionKind, name types.NamespacedName, extend func(obj map[string]any)) interceptor.Funcs {
+	add := func(obj *unstructured.Unstructured) {
+		if obj.GroupVersionKind() == kind && client.ObjectKeyFromObject(obj) == name {
+			extend(obj.Object)
+		}
+	}
+	return interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if rawObj, ok := obj.(*unstructured.Unstructured); ok {
+				add(rawObj)
+			}
+			return nil
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if rawList, ok := list.(*unstructured.UnstructuredList); ok {
+				for i := range rawList.Items {
+					add(&rawList.Items[i])
+				}
+			}
+			return nil
+		},
+	}
 }
 
 // setField sets a field of a raw object by its path, which can index lists:
@@ -399,6 +494,10 @@ func reconcileRequest() ctrl.Request {
 	return ctrl.Request{NamespacedName: testGatewayKey}
 }
 
+func routeKey(name string) types.NamespacedName {
+	return types.NamespacedName{Namespace: testNamespace, Name: name}
+}
+
 func reconcileGateway(t *testing.T, c client.Client, tr *translation) (ctrl.Result, error) {
 	t.Helper()
 
@@ -428,6 +527,13 @@ func storedGateway(t *testing.T, c client.Client) *gatewayv1.Gateway {
 	t.Helper()
 
 	return stored(t, c, &gatewayv1.Gateway{}, testGatewayKey)
+}
+
+// storedRoute reads the route the reconcile tests attach.
+func storedRoute(t *testing.T, c client.Client) *gatewayv1.HTTPRoute {
+	t.Helper()
+
+	return stored(t, c, &gatewayv1.HTTPRoute{}, types.NamespacedName{Namespace: testNamespace, Name: testRouteName})
 }
 
 func requireCondition(t *testing.T, conditions []metav1.Condition, conditionType string,

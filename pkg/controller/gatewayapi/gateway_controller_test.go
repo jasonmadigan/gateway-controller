@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -22,6 +23,7 @@ import (
 
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 )
 
 // published returns what the test gateway published, nil where it did not.
@@ -158,7 +160,7 @@ func TestReconcileNeverTouchesAGatewayOfAnotherClass(t *testing.T) {
 	class.Name = "other"
 	gateway := testGateway(func(gateway *gatewayv1.Gateway) { gateway.Spec.GatewayClassName = "other" })
 	var writes sent
-	c := workloadClient(t, writes.funcs(), class, gateway)
+	c := workloadClient(t, writes.funcs(), class, gateway, testRoute(testRouteName, parentRef("edge")))
 	before := storedGateway(t, c)
 	tr := &translation{}
 
@@ -175,6 +177,61 @@ func TestReconcileNeverTouchesAGatewayOfAnotherClass(t *testing.T) {
 	}
 	if got := published(t, c); len(got) != 0 {
 		t.Errorf("published %d objects for a gateway of another class", len(got))
+	}
+}
+
+func TestReconcileWritesAndTakesBackRouteParentStatus(t *testing.T) {
+	t.Parallel()
+
+	foreign := gatewayv1.RouteParentStatus{
+		ParentRef:      parentRef("edge"),
+		ControllerName: otherController,
+		Conditions:     []metav1.Condition{theirs()},
+	}
+	otherGateway := gatewayv1.RouteParentStatus{
+		ParentRef:      parentRef("other"),
+		ControllerName: ControllerName,
+		Conditions: []metav1.Condition{{
+			Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue,
+			Reason: string(gatewayv1.RouteReasonAccepted), ObservedGeneration: 1, LastTransitionTime: metav1.Unix(0, 0),
+		}},
+	}
+	route := testRoute(testRouteName, parentRef("edge"), parentRef("other"))
+	route.Status.Parents = []gatewayv1.RouteParentStatus{foreign, otherGateway}
+	c := workloadClient(t, interceptor.Funcs{}, testGateway(), route)
+	tr := &translation{}
+
+	mustReconcileGateway(t, c, tr)
+
+	parents := storedRoute(t, c).Status.Parents
+	if len(parents) != 3 {
+		t.Fatalf("parents = %+v, want the two found and one for the gateway", parents)
+	}
+	if !equality.Semantic.DeepEqual(parents[0], foreign) || !equality.Semantic.DeepEqual(parents[1], otherGateway) {
+		t.Errorf("parents kept = %+v, want them as found and in place", parents[:2])
+	}
+	ours := parents[2]
+	if ours.ControllerName != ControllerName || !equality.Semantic.DeepEqual(ours.ParentRef, parentRef("edge")) {
+		t.Errorf("parent written = %+v, want this controller's for edge", ours)
+	}
+	requireCondition(t, ours.Conditions, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue,
+		string(gatewayv1.RouteReasonAccepted), 1)
+
+	// the route stops naming the gateway
+	route = storedRoute(t, c)
+	route.Spec.ParentRefs = []gatewayv1.ParentReference{parentRef("other")}
+	route.Generation = 2
+	if err := c.Update(t.Context(), route); err != nil {
+		t.Fatalf("update route: %v", err)
+	}
+	mustReconcileGateway(t, c, tr)
+
+	parents = storedRoute(t, c).Status.Parents
+	if want := []gatewayv1.RouteParentStatus{foreign, otherGateway}; !equality.Semantic.DeepEqual(parents, want) {
+		t.Errorf("parents = %+v, want only the ones the gateway did not write: %+v", parents, want)
+	}
+	if len(tr.input.Routes) != 0 {
+		t.Errorf("attached %d routes after the only one stopped naming the gateway", len(tr.input.Routes))
 	}
 }
 
@@ -271,7 +328,7 @@ func TestReconcileTakesBackWhatADeletedGatewayLeft(t *testing.T) {
 	t.Parallel()
 
 	var writes sent
-	c := workloadClient(t, writes.funcs(), testGateway())
+	c := workloadClient(t, writes.funcs(), testGateway(), testRoute(testRouteName, parentRef("edge")))
 	tr := &translation{}
 	mustReconcileGateway(t, c, tr)
 	versions := map[string]string{}
@@ -298,17 +355,20 @@ func TestReconcileTakesBackWhatADeletedGatewayLeft(t *testing.T) {
 			t.Errorf("delete of %s carried %+v, want its uid and resourceVersion %s", key, precondition, version)
 		}
 	}
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 0 {
+		t.Errorf("parents = %+v after the gateway went", parents)
+	}
 }
 
 // the garbage collector removes a deleted gateway's objects as its deletion
-// asks.
+// asks, so the controller only takes back the route statuses while it goes.
 func TestReconcileLeavesAGoingGatewaysObjectsToTheGarbageCollector(t *testing.T) {
 	t.Parallel()
 
 	gateway := testGateway(func(gateway *gatewayv1.Gateway) {
 		gateway.Finalizers = []string{"example.net/hold"}
 	})
-	c := workloadClient(t, interceptor.Funcs{}, gateway)
+	c := workloadClient(t, interceptor.Funcs{}, gateway, testRoute(testRouteName, parentRef("edge")))
 	tr := &translation{}
 	mustReconcileGateway(t, c, tr)
 
@@ -324,6 +384,36 @@ func TestReconcileLeavesAGoingGatewaysObjectsToTheGarbageCollector(t *testing.T)
 	if tr.input != nil {
 		t.Error("attached a gateway on its way out")
 	}
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 0 {
+		t.Errorf("parents = %+v while the gateway goes", parents)
+	}
+}
+
+// nothing can be created in a namespace being deleted, which takes the
+// gateway and what it published with it
+func TestReconcilePublishesNothingInANamespaceBeingDeleted(t *testing.T) {
+	t.Parallel()
+
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: testNamespace, Finalizers: []string{"kubernetes"}, DeletionTimestamp: new(metav1.Now()),
+	}}
+	var writes sent
+	route := testRoute(testRouteName, parentRef("edge"))
+	route.Status.Parents = []gatewayv1.RouteParentStatus{{
+		ParentRef: parentRef("edge"), ControllerName: ControllerName,
+		Conditions: []metav1.Condition{condition(string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue, "Accepted")},
+	}}
+	c := workloadClient(t, writes.funcs(), namespace, testGateway(), route)
+	tr := &translation{}
+
+	mustReconcileGateway(t, c, tr)
+
+	if tr.input != nil || writes.creates+writes.updates+writes.deletes != 0 {
+		t.Errorf("attached %v and sent %+v for a gateway whose namespace is being deleted", tr.input != nil, writes)
+	}
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 0 {
+		t.Errorf("parents = %+v while the gateway goes", parents)
+	}
 }
 
 func TestReconcileTakesBackWhatAGatewayLeftWhenItMovesClass(t *testing.T) {
@@ -331,7 +421,7 @@ func TestReconcileTakesBackWhatAGatewayLeftWhenItMovesClass(t *testing.T) {
 
 	class := testClass(otherController)
 	class.Name = "other"
-	c := workloadClient(t, interceptor.Funcs{}, class, testGateway())
+	c := workloadClient(t, interceptor.Funcs{}, class, testGateway(), testRoute(testRouteName, parentRef("edge")))
 	tr := &translation{}
 	mustReconcileGateway(t, c, tr)
 
@@ -345,6 +435,9 @@ func TestReconcileTakesBackWhatAGatewayLeftWhenItMovesClass(t *testing.T) {
 
 	if got := published(t, c); len(got) != 0 {
 		t.Errorf("%d published objects outlived the move", len(got))
+	}
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 0 {
+		t.Errorf("parents = %+v after the gateway moved", parents)
 	}
 	// its conditions are the new controller's to write now
 	if after := storedGateway(t, c); after.ResourceVersion != moved.ResourceVersion {
@@ -501,7 +594,7 @@ func TestReconcileServesNoGatewayOfAClassItDoesNotAccept(t *testing.T) {
 	t.Parallel()
 
 	var writes sent
-	c := workloadClient(t, writes.funcs(), testGateway())
+	c := workloadClient(t, writes.funcs(), testGateway(), testRoute(testRouteName, parentRef("edge")))
 	tr := &translation{}
 	mustReconcileGateway(t, c, tr)
 
@@ -522,6 +615,9 @@ func TestReconcileServesNoGatewayOfAClassItDoesNotAccept(t *testing.T) {
 	}
 	if got := published(t, c); len(got) != 0 {
 		t.Errorf("%d published objects outlived the class's acceptance", len(got))
+	}
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 0 {
+		t.Errorf("parents = %+v for a gateway that is not served", parents)
 	}
 	gateway := storedGateway(t, c)
 	accepted := requireCondition(t, gateway.Status.Conditions, string(gatewayv1.GatewayConditionAccepted),
@@ -546,6 +642,36 @@ func TestReconcileServesNoGatewayOfAClassItDoesNotAccept(t *testing.T) {
 	}
 	requireCondition(t, storedGateway(t, c).Status.Conditions, string(gatewayv1.GatewayConditionAccepted),
 		metav1.ConditionTrue, string(gatewayv1.GatewayReasonAccepted), 1)
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 1 {
+		t.Errorf("parents = %+v once the class is accepted again", parents)
+	}
+}
+
+func TestReconcileReportsTheRulesCompileLeavesOut(t *testing.T) {
+	t.Parallel()
+
+	c := workloadClient(t, interceptor.Funcs{}, testGateway(), testRoute(testRouteName, parentRef("edge")))
+	unserved := []compile.Unserved{{
+		Listener: "http",
+		Source:   ir.RuleSource{Namespace: testNamespace, Name: testRouteName, Index: 0},
+		Message:  "query parameter matches are not supported",
+	}}
+	compiled := compiledListener(testImage)
+	compiled.Unserved = unserved
+	tr := &translation{compiled: compiled}
+
+	mustReconcileGateway(t, c, tr)
+
+	if !reflect.DeepEqual(tr.unserved, unserved) {
+		t.Errorf("MarkUnserved got %+v, want %+v", tr.unserved, unserved)
+	}
+	// marked before the route status is written
+	parents := storedRoute(t, c).Status.Parents
+	if len(parents) != 1 {
+		t.Fatalf("parents = %+v, want one", parents)
+	}
+	requireCondition(t, parents[0].Conditions, string(gatewayv1.RouteConditionResolvedRefs), metav1.ConditionFalse,
+		string(gatewayv1.RouteReasonUnsupportedValue), 1)
 }
 
 func TestReconcileReportsACompileFailureAndKeepsWhatServes(t *testing.T) {
@@ -660,6 +786,24 @@ func TestReconcileGatewayConflictsOnAStaleRead(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:   "route",
+			target: &gatewayv1.HTTPRoute{},
+			race: func(obj client.Object) {
+				route := obj.(*gatewayv1.HTTPRoute) //nolint:forcetypeassert // target says what it is
+				route.Status.Parents = append(route.Status.Parents, gatewayv1.RouteParentStatus{
+					ParentRef: parentRef("theirs"), ControllerName: otherController,
+					Conditions: []metav1.Condition{theirs()},
+				})
+			},
+			kept: func(t *testing.T, c client.Client) {
+				t.Helper()
+				parents := storedRoute(t, c).Status.Parents
+				if len(parents) != 2 || parents[0].ControllerName != otherController {
+					t.Errorf("parents = %+v, want another writer's entry kept beside this controller's", parents)
+				}
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -671,6 +815,7 @@ func TestReconcileGatewayConflictsOnAStaleRead(t *testing.T) {
 				SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object,
 					patch client.Patch, opts ...client.SubResourcePatchOption,
 				) error {
+					// the layer writes route status raw, so the kind is what tells
 					written, err := apiutil.GVKForObject(obj, c.Scheme())
 					if err != nil {
 						return err
@@ -692,7 +837,7 @@ func TestReconcileGatewayConflictsOnAStaleRead(t *testing.T) {
 					}
 					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
 				},
-			}, testGateway())
+			}, testGateway(), testRoute(testRouteName, parentRef("edge")))
 			tr := &translation{}
 
 			if result, err := reconcileGateway(t, c, tr); err != nil || result.RequeueAfter != conflictRetry {

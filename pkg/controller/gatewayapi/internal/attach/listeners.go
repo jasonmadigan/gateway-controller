@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
@@ -17,10 +18,14 @@ type (
 
 // listenerState is one listener and what was decided about it.
 type listenerState struct {
-	spec *gatewayv1.Listener
+	spec     *gatewayv1.Listener
+	hostname string
 	// protocol is empty when the listener's protocol is not served.
 	protocol ir.Protocol
+	// kinds holds HTTPRoute or nothing.
 	kinds    []gatewayv1.RouteGroupKind
+	from     gatewayv1.FromNamespaces
+	selector labels.Selector
 	// defect is what is wrong with the listener on its own.
 	defect *listenerFinding
 	// conflict is what it shares with another listener and may not.
@@ -57,11 +62,12 @@ func (w *world) listeners(withheld bool) []*listenerState {
 func (w *world) listener(spec *gatewayv1.Listener) *listenerState {
 	state := &listenerState{
 		spec:     spec,
+		hostname: string(orDefault(spec.Hostname, "")),
 		protocol: servedProtocol(spec.Protocol),
 	}
 
 	var badKinds []listenerFinding
-	state.kinds, badKinds = routeKinds(spec.AllowedRoutes)
+	state.kinds, badKinds = routeKinds(spec.AllowedRoutes, state.protocol)
 	if state.protocol == "" {
 		state.defect = &listenerFinding{
 			reason:  gatewayv1.ListenerReasonUnsupportedProtocol,
@@ -71,6 +77,9 @@ func (w *world) listener(spec *gatewayv1.Listener) *listenerState {
 		return state
 	}
 
+	var badPolicy *listenerFinding
+	state.from, state.selector, badPolicy = namespacePolicy(spec.AllowedRoutes)
+	state.defect = badPolicy
 	state.unresolved = append(state.unresolved, badKinds...)
 	return state
 }
@@ -88,22 +97,72 @@ func servedProtocol(protocol gatewayv1.ProtocolType) ir.Protocol {
 
 // routeKinds returns the route kinds a listener takes, which the api wants
 // listed even when the listener names others it cannot take.
-func routeKinds(allowed *gatewayv1.AllowedRoutes) ([]gatewayv1.RouteGroupKind, []listenerFinding) {
+func routeKinds(allowed *gatewayv1.AllowedRoutes, protocol ir.Protocol) ([]gatewayv1.RouteGroupKind, []listenerFinding) {
+	httpRoute := gatewayv1.RouteGroupKind{Group: new(gatewayv1.Group(gatewayv1.GroupName)), Kind: kindHTTPRoute}
 	if allowed == nil || len(allowed.Kinds) == 0 {
-		return []gatewayv1.RouteGroupKind{}, nil
+		if protocol == "" {
+			return []gatewayv1.RouteGroupKind{}, nil
+		}
+		return []gatewayv1.RouteGroupKind{httpRoute}, nil
 	}
 
 	kinds := []gatewayv1.RouteGroupKind{}
 	var unknown []string
 	for _, kind := range allowed.Kinds {
 		group := deref(kind.Group, gatewayv1.GroupName)
-		unknown = append(unknown, describeKind(group, kind.Kind))
+		switch {
+		case protocol == "" || group != gatewayv1.GroupName || kind.Kind != kindHTTPRoute:
+			unknown = append(unknown, describeKind(group, kind.Kind))
+		case len(kinds) == 0:
+			kinds = append(kinds, httpRoute)
+		}
+	}
+	if len(unknown) == 0 {
+		return kinds, nil
 	}
 	return kinds, []listenerFinding{{
 		reason: gatewayv1.ListenerReasonInvalidRouteKinds,
 		message: fmt.Sprintf("allowedRoutes.kinds names %s, which this listener cannot take",
 			strings.Join(unknown, ", ")),
 	}}
+}
+
+// namespacePolicy reads which namespaces routes may attach from. A policy
+// that cannot be read admits none.
+func namespacePolicy(allowed *gatewayv1.AllowedRoutes) (gatewayv1.FromNamespaces, labels.Selector, *listenerFinding) {
+	from := gatewayv1.NamespacesFromSame
+	var selector *metav1.LabelSelector
+	if allowed != nil && allowed.Namespaces != nil {
+		from = orDefault(allowed.Namespaces.From, gatewayv1.NamespacesFromSame)
+		selector = allowed.Namespaces.Selector
+	}
+
+	switch from {
+	case gatewayv1.NamespacesFromAll, gatewayv1.NamespacesFromSame:
+		return from, nil, nil
+	case gatewayv1.NamespacesFromSelector:
+		if selector == nil {
+			return gatewayv1.NamespacesFromNone, nil, &listenerFinding{
+				reason:  gatewayv1.ListenerReasonInvalid,
+				message: "allowedRoutes.namespaces.selector is required when from is Selector",
+			}
+		}
+		parsed, err := metav1.LabelSelectorAsSelector(selector)
+		if err != nil {
+			return gatewayv1.NamespacesFromNone, nil, &listenerFinding{
+				reason:  gatewayv1.ListenerReasonInvalid,
+				message: fmt.Sprintf("allowedRoutes.namespaces.selector is invalid: %v", err),
+			}
+		}
+		return from, parsed, nil
+	case gatewayv1.NamespacesFromNone:
+		return gatewayv1.NamespacesFromNone, nil, nil
+	default:
+		return gatewayv1.NamespacesFromNone, nil, &listenerFinding{
+			reason:  gatewayv1.ListenerReasonUnsupportedValue,
+			message: fmt.Sprintf("allowedRoutes.namespaces.from %s is not supported", from),
+		}
+	}
 }
 
 // markConflicts refuses the listeners of a port that listeners of more than
@@ -137,8 +196,13 @@ func (s *listenerState) valid() bool {
 	return s.defect == nil && s.conflict == nil
 }
 
+// takesRoutes reports whether HTTPRoutes may attach at all.
+func (s *listenerState) takesRoutes() bool {
+	return len(s.kinds) > 0
+}
+
 // serving reports whether the listener goes into the intermediate form.
-// Route kinds it names and cannot take do not stop it serving.
+// Route kinds it names and cannot take do not stop it serving the others.
 func (s *listenerState) serving() bool {
 	if s.withheld || !s.valid() {
 		return false

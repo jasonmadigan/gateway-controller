@@ -94,6 +94,26 @@ func TestReconcileReportsAFailedChildWrite(t *testing.T) {
 	}
 }
 
+// a route is told where it stands while what it attached to cannot be written
+func TestReconcileWritesRouteStatusWhileAChildWriteFails(t *testing.T) {
+	t.Parallel()
+
+	refuses := true
+	refusal := apierrors.NewServiceUnavailable("etcd is unavailable")
+	c := workloadClient(t, refusing(&refuses, &appsv1.Deployment{}, refusal), testGateway(),
+		testRoute(testRouteName, parentRef("edge")))
+
+	if _, err := reconcileGateway(t, c, &translation{}); !errors.Is(err, refusal) {
+		t.Fatalf("Reconcile() error = %v, want the refused write returned for a retry", err)
+	}
+	parents := storedRoute(t, c).Status.Parents
+	if len(parents) != 1 {
+		t.Fatalf("parents = %+v, want the gateway's", parents)
+	}
+	requireCondition(t, parents[0].Conditions, string(gatewayv1.RouteConditionAccepted), metav1.ConditionTrue,
+		string(gatewayv1.RouteReasonAccepted), 1)
+}
+
 // a config its configmap could not hold is found before any of the workload
 // is written and reported once, as a proxy's is: the api server would refuse
 // it on every retry

@@ -2,6 +2,7 @@ package gatewayapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -11,6 +12,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -99,6 +103,7 @@ func setGatewayStatus(gateway *gatewayv1.Gateway, attached *attach.Output, progr
 		listeners = append(listeners, gatewayv1.ListenerStatus{
 			Name:           desired.Name,
 			SupportedKinds: desired.SupportedKinds,
+			AttachedRoutes: desired.AttachedRoutes,
 			Conditions:     mergeConditions(existing, conditions, gateway.Generation, listenerConditionTypes.Has),
 		})
 	}
@@ -262,6 +267,64 @@ func unmetAddresses(requested []gatewayv1.GatewaySpecAddress, given []gatewayv1.
 	return unmet
 }
 
+// parentEntry is one entry of a route's merged parent statuses: one found on
+// the route and kept whole, by where it was found, or one of this
+// controller's, found below zero.
+type parentEntry struct {
+	found  int
+	status gatewayv1.RouteParentStatus
+}
+
+// mergeParents returns a route's parent statuses with this controller's
+// entries for one gateway replaced by desired. entries of other controllers,
+// and this controller's for other gateways, are kept as found and in place.
+func mergeParents(route *gatewayv1.HTTPRoute, gateway types.NamespacedName,
+	desired []gatewayv1.RouteParentStatus,
+) []parentEntry {
+	merged := make([]parentEntry, 0, len(route.Status.Parents)+len(desired))
+	placed := make([]bool, len(desired))
+	entry := func(at int, existing []metav1.Condition) parentEntry {
+		placed[at] = true
+		return parentEntry{found: -1, status: gatewayv1.RouteParentStatus{
+			ParentRef:      desired[at].ParentRef,
+			ControllerName: ControllerName,
+			Conditions: mergeConditions(existing, desired[at].Conditions, route.Generation,
+				func(string) bool { return true }),
+		}}
+	}
+
+	for i := range route.Status.Parents {
+		parent := &route.Status.Parents[i]
+		if named, ok := parentGateway(route.Namespace, parent.ParentRef); !ok || named != gateway ||
+			parent.ControllerName != ControllerName {
+			merged = append(merged, parentEntry{found: i, status: *parent})
+			continue
+		}
+		at := slices.IndexFunc(desired, func(status gatewayv1.RouteParentStatus) bool {
+			return equality.Semantic.DeepEqual(status.ParentRef, parent.ParentRef)
+		})
+		if at >= 0 && !placed[at] {
+			merged = append(merged, entry(at, parent.Conditions))
+		}
+	}
+	for at := range desired {
+		if !placed[at] {
+			merged = append(merged, entry(at, nil))
+		}
+	}
+	return merged
+}
+
+// parentStatuses returns the statuses of merged entries.
+func parentStatuses(merged []parentEntry) []gatewayv1.RouteParentStatus {
+	// never nil: the field is required, and a merge patch drops a null
+	statuses := make([]gatewayv1.RouteParentStatus, 0, len(merged))
+	for _, entry := range merged {
+		statuses = append(statuses, entry.status)
+	}
+	return statuses
+}
+
 // patchGatewayStatus writes the gateway's status when it differs from the
 // original read. a merge patch replaces each list whole, so it is locked on
 // the version read: a stale read conflicts and is retried rather than dropping
@@ -274,6 +337,88 @@ func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, original, ga
 	patch := client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})
 	if err := r.Status().Patch(ctx, gateway, patch); err != nil {
 		return fmt.Errorf("patch gateway status: %w", err)
+	}
+	return nil
+}
+
+// writeRouteStatuses brings every route's parent statuses for the gateway in
+// line with desired. routes are as gathered; one that carries such a status
+// and is not among them has stopped naming the gateway, and loses it.
+func (r *GatewayReconciler) writeRouteStatuses(ctx context.Context, gateway types.NamespacedName,
+	routes []*unstructured.Unstructured, desired []attach.RouteStatus,
+) error {
+	parents := make(map[types.NamespacedName][]gatewayv1.RouteParentStatus, len(desired))
+	for i := range desired {
+		parents[types.NamespacedName{Namespace: desired[i].Namespace, Name: desired[i].Name}] = desired[i].Parents
+	}
+
+	reported := rawList(httpRouteKind)
+	if err := r.cache.List(ctx, reported, client.MatchingFields{indexRouteStatuses: gateway.String()}); err != nil {
+		return fmt.Errorf("list httproutes with a status for the gateway: %w", err)
+	}
+	for i := range reported.Items {
+		route := &reported.Items[i]
+		if !slices.ContainsFunc(routes, func(gathered *unstructured.Unstructured) bool {
+			return client.ObjectKeyFromObject(gathered) == client.ObjectKeyFromObject(route)
+		}) {
+			routes = append(routes, route)
+		}
+	}
+
+	// each route is its own write, and one that fails must not hold up the rest
+	var errs []error
+	for _, route := range routes {
+		errs = append(errs, r.writeRouteStatus(ctx, route, gateway, parents[client.ObjectKeyFromObject(route)]))
+	}
+	return errors.Join(errs...)
+}
+
+// writeRouteStatus brings a route's parent statuses for the gateway in line
+// with desired. the write is made on the route as read, so the entries of
+// other writers keep what the controller's types do not know of them.
+func (r *GatewayReconciler) writeRouteStatus(ctx context.Context, route *unstructured.Unstructured,
+	gateway types.NamespacedName, desired []gatewayv1.RouteParentStatus,
+) error {
+	key := client.ObjectKeyFromObject(route)
+	typed, err := decode[gatewayv1.HTTPRoute](route)
+	if err != nil {
+		return err
+	}
+	merged := mergeParents(typed, gateway, desired)
+	if equality.Semantic.DeepEqual(typed.Status.Parents, parentStatuses(merged)) {
+		return nil
+	}
+
+	// found as read, which the typed entries follow in order. a route that
+	// decoded has a list there, or nothing
+	var found []any
+	if status, ok := route.Object["status"].(map[string]any); ok && status["parents"] != nil {
+		if found, ok = status["parents"].([]any); !ok || len(found) != len(typed.Status.Parents) {
+			return fmt.Errorf("read httproute %s status: status.parents is not the list it decoded from", key)
+		}
+	}
+	parents := make([]any, 0, len(merged))
+	for _, entry := range merged {
+		if entry.found >= 0 {
+			parents = append(parents, runtime.DeepCopyJSONValue(found[entry.found]))
+			continue
+		}
+		parent, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&entry.status)
+		if err != nil {
+			return fmt.Errorf("write httproute %s status: %w", key, err)
+		}
+		parents = append(parents, parent)
+	}
+	written := route.DeepCopy()
+	if err := unstructured.SetNestedSlice(written.Object, parents, "status", "parents"); err != nil {
+		return fmt.Errorf("write httproute %s status: %w", key, err)
+	}
+
+	// a merge patch replaces the list whole, so it is locked on the version
+	// read: a stale read conflicts and is retried
+	patch := client.MergeFromWithOptions(route, client.MergeFromWithOptimisticLock{})
+	if err := r.Status().Patch(ctx, written, patch); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("patch httproute %s status: %w", key, err)
 	}
 	return nil
 }

@@ -58,6 +58,7 @@ func TestUnservedResources(t *testing.T) {
 			want: []string{
 				"gatewayclasses.v1.gateway.networking.k8s.io",
 				"gateways.v1.gateway.networking.k8s.io",
+				"httproutes.v1.gateway.networking.k8s.io",
 			},
 		},
 	}
@@ -163,6 +164,13 @@ func TestDeniedWatches(t *testing.T) {
 			name:   "an identity that may not ask",
 			answer: func(authorizationv1.ResourceAttributes) (bool, error) { return false, forbidden },
 			want:   deniedFor("list", "watch"),
+		},
+		{
+			name: "an identity allowed everything but the backends the layer caches itself",
+			answer: func(asked authorizationv1.ResourceAttributes) (bool, error) {
+				return asked.Group != "discovery.k8s.io", nil
+			},
+			want: []string{"list endpointslices.discovery.k8s.io", "watch endpointslices.discovery.k8s.io"},
 		},
 	}
 

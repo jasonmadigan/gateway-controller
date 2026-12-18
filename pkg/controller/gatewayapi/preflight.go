@@ -7,6 +7,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -21,17 +22,20 @@ import (
 // needs has to be served and what it watches has to be permitted.
 
 // what the layer needs served, all at gatewayv1.GroupVersion
-var requiredResources = []string{"gatewayclasses", "gateways"}
+var requiredResources = []string{"gatewayclasses", "gateways", "httproutes"}
 
-// what its controllers watch, in the manager's cache. a
+// what its controllers watch, in the manager's cache or the layer's own. a
 // kind gains an entry here with the controller that watches it, alongside the
 // rbac marker granting the watch.
 var watchedResources = []schema.GroupResource{
 	{Group: gatewayv1.GroupName, Resource: "gatewayclasses"},
 	{Group: gatewayv1.GroupName, Resource: "gateways"},
+	{Group: gatewayv1.GroupName, Resource: "httproutes"},
 	{Group: corev1.GroupName, Resource: "services"},
 	{Group: corev1.GroupName, Resource: "configmaps"},
+	{Group: corev1.GroupName, Resource: "namespaces"},
 	{Group: appsv1.GroupName, Resource: "deployments"},
+	{Group: discoveryv1.GroupName, Resource: "endpointslices"},
 }
 
 func UnservedResources(ctx context.Context, dc discovery.ServerResourcesInterfaceWithContext) ([]string, error) {

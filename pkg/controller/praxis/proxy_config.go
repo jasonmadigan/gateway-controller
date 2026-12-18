@@ -238,7 +238,8 @@ func readinessWildcard(primary corev1.IPFamily) string {
 // (already-mounted) TLS material, so a TLS-enabled proxy keeps no plaintext
 // port — a TCP probe still succeeds against a TLS listener, which accepts the
 // connection before any handshake.
-func renderReadinessListener(spec *praxisv1alpha1.ProxySpec, primary corev1.IPFamily) nativeListener {
+func renderReadinessListener(proxy *Workload, primary corev1.IPFamily) nativeListener {
+	spec := proxy.Spec
 	var listenerTLS *nativeTLS
 	if len(spec.Listeners) > 0 {
 		listenerTLS = renderListenerTLS(&spec.Listeners[0])
@@ -471,7 +472,8 @@ type renderedPolicy struct {
 	UID types.UID
 }
 
-func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1alpha1.ProxySpec, namespace string, primary corev1.IPFamily) (*renderedConfig, error) {
+func renderProxyConfig(ctx context.Context, reader client.Reader, proxy *Workload, primary corev1.IPFamily) (*renderedConfig, error) {
+	spec, namespace := proxy.Spec, proxy.Namespace
 	tokens, err := planServiceAccountTokens(spec.ServiceAccountTokens)
 	if err != nil {
 		return nil, fmt.Errorf("plan service account tokens: %w", err)
@@ -540,9 +542,9 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 	// wildcard listener to target. It executes only the health-only
 	// static_response chain, so it accepts connections purely for the
 	// probe and cannot route application traffic.
-	renderReadiness := podIPListener(spec, primary) == nil
+	renderReadiness := proxy.rendersReadinessListener(primary)
 	if renderReadiness {
-		cfg.Listeners = append(cfg.Listeners, renderReadinessListener(spec, primary))
+		cfg.Listeners = append(cfg.Listeners, renderReadinessListener(proxy, primary))
 	}
 
 	if len(spec.FilterChains) > 0 {
@@ -574,15 +576,25 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, spec *praxisv1
 	// The readiness listener's chain is rendered next to the spec chains
 	// so its named reference resolves.
 	if renderReadiness {
-		cfg.FilterChains = append(cfg.FilterChains, readinessFilterChain(spec))
+		chain := readinessFilterChain(spec)
+		cfg.FilterChains = append(cfg.FilterChains, chain)
 	}
 
+	out, err := marshalConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	rendered.Config = string(out)
+	return rendered, nil
+}
+
+// marshalConfig renders the config as YAML.
+func marshalConfig(cfg nativeConfig) ([]byte, error) {
 	out, err := yaml.Marshal(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("marshal config: %w", err)
 	}
-	rendered.Config = string(out)
-	return rendered, nil
+	return out, nil
 }
 
 const nativeNameKey = "name"

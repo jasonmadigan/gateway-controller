@@ -187,7 +187,9 @@ patch failed or a later check replaced the failure reason, for example with
 `ServiceFamilyConflict`. The next publication attempt corrects the count.
 
 Equality of the two revision fields alone cannot prove that the latest
-spec was published. The publication ordering and status patch are in
+spec was published. The publication ordering is in
+[`WorkloadPublisher.Publish`](../pkg/controller/praxis/workload.go) and the
+status patch in
 [`ProxyReconciler.reconcile`](../pkg/controller/praxis/proxy_controller.go).
 
 ## Policy status

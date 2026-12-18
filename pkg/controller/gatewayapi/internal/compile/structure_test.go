@@ -197,12 +197,18 @@ func (c *structureCheck) pipeline(listener string, filters []modelFilter) {
 }
 
 // headers checks what the headers filter refuses at load: a name that is
-// not a token
+// not a token, a value with a control character, a hop-by-hop response header
+// set or added
 func (c *structureCheck) headers(listener string, filter *modelFilter) {
 	config := &filter.headers
 	for _, header := range slices.Concat(config.RequestSet, config.RequestAdd, config.ResponseSet, config.ResponseAdd) {
-		if !headerNamePattern.MatchString(header.Name) {
+		if !headerNamePattern.MatchString(header.Name) || !validHeaderValue(header.Value) {
 			c.fail("%s: filter %q sets header %q to %q", listener, filter.name, header.Name, header.Value)
+		}
+	}
+	for _, header := range slices.Concat(config.ResponseSet, config.ResponseAdd) {
+		if slices.Contains(responseHopByHop, strings.ToLower(header.Name)) {
+			c.fail("%s: filter %q sets the hop-by-hop response header %q", listener, filter.name, header.Name)
 		}
 	}
 	for _, name := range slices.Concat(config.RequestRemove, config.ResponseRemove) {

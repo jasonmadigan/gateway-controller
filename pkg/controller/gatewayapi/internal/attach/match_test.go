@@ -1,6 +1,7 @@
 package attach
 
 import (
+	"net/http"
 	"testing"
 
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -24,10 +25,22 @@ func requestHeaderModifier(modifier gatewayv1.HTTPHeaderFilter) gatewayv1.HTTPRo
 	}
 }
 
+func requestRedirect(redirect gatewayv1.HTTPRequestRedirectFilter) gatewayv1.HTTPRouteFilter {
+	return gatewayv1.HTTPRouteFilter{Type: gatewayv1.HTTPRouteFilterRequestRedirect, RequestRedirect: &redirect}
+}
+
 func setHeaders(pairs ...string) []gatewayv1.HTTPHeader {
 	var headers []gatewayv1.HTTPHeader
 	for idx := 0; idx+1 < len(pairs); idx += 2 {
 		headers = append(headers, gatewayv1.HTTPHeader{Name: gatewayv1.HTTPHeaderName(pairs[idx]), Value: pairs[idx+1]})
+	}
+	return headers
+}
+
+func irHeaders(pairs ...string) []ir.Header {
+	var headers []ir.Header
+	for idx := 0; idx+1 < len(pairs); idx += 2 {
+		headers = append(headers, ir.Header{Name: pairs[idx], Value: pairs[idx+1]})
 	}
 	return headers
 }
@@ -144,6 +157,80 @@ func TestMatchingConformance(t *testing.T) {
 					servedRule(source(3), anyHost, []ir.Match{matchPrefix("/match/")}, v3),
 					servedRule(source(4), anyHost, []ir.Match{matchPrefix("/match/prefix/")}, v1),
 					servedRule(source(5), anyHost, []ir.Match{matchPrefix("/match/prefix/one")}, v2))
+			},
+		},
+		{
+			name: "HTTPRouteRedirectHostAndStatus",
+			cluster: conformanceBase().add(route(infraNS, "redirect-host-and-status", parent("same-namespace"),
+				rule(match(prefix("/hostname-redirect")), requestRedirect(gatewayv1.HTTPRequestRedirectFilter{
+					Hostname: new(gatewayv1.PreciseHostname("example.org")),
+				})),
+				rule(match(prefix("/host-and-status")), requestRedirect(gatewayv1.HTTPRequestRedirectFilter{
+					StatusCode: new(http.StatusMovedPermanently), Hostname: new(gatewayv1.PreciseHostname("example.org")),
+				})))),
+			gateway:   "same-namespace",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("http", 1)},
+			routes:    []routeWant{accepted(infraNS, "redirect-host-and-status")},
+			served: func(c *cluster) *ir.Gateway {
+				return sameNamespaceRules(
+					servedRule(c.source(infraNS, "redirect-host-and-status", 0), anyHost,
+						[]ir.Match{matchPrefix("/hostname-redirect")}, ir.Backend{},
+						ir.Filter{Redirect: &ir.Redirect{Hostname: "example.org", StatusCode: http.StatusFound}}),
+					servedRule(c.source(infraNS, "redirect-host-and-status", 1), anyHost,
+						[]ir.Match{matchPrefix("/host-and-status")}, ir.Backend{},
+						ir.Filter{Redirect: &ir.Redirect{Hostname: "example.org", StatusCode: http.StatusMovedPermanently}}))
+			},
+		},
+		{
+			name: "HTTPRouteRequestHeaderModifier",
+			cluster: conformanceBase().add(route(infraNS, "request-header-modifier", parent("same-namespace"),
+				rule(match(prefix("/set")), requestHeaderModifier(gatewayv1.HTTPHeaderFilter{
+					Set: setHeaders("X-Header-Set", "set-overwrites-values"),
+				}), backend("infra-backend-v1", 8080)),
+				rule(match(prefix("/add")), requestHeaderModifier(gatewayv1.HTTPHeaderFilter{
+					Add: setHeaders("X-Header-Add", "add-appends-values"),
+				}), backend("infra-backend-v1", 8080)),
+				rule(match(prefix("/remove")), requestHeaderModifier(gatewayv1.HTTPHeaderFilter{
+					Remove: []string{"X-Header-Remove"},
+				}), backend("infra-backend-v1", 8080)),
+				rule(match(prefix("/multiple")), requestHeaderModifier(gatewayv1.HTTPHeaderFilter{
+					Set:    setHeaders("X-Header-Set-1", "header-set-1", "X-Header-Set-2", "header-set-2"),
+					Add:    setHeaders("X-Header-Add-1", "header-add-1", "X-Header-Add-2", "header-add-2", "X-Header-Add-3", "header-add-3"),
+					Remove: []string{"X-Header-Remove-1", "X-Header-Remove-2"},
+				}), backend("infra-backend-v1", 8080)),
+				rule(match(prefix("/case-insensitivity")), requestHeaderModifier(gatewayv1.HTTPHeaderFilter{
+					Set:    setHeaders("X-Header-Set", "header-set"),
+					Add:    setHeaders("X-Header-Add", "header-add"),
+					Remove: []string{"X-Header-Remove"},
+				}), backend("infra-backend-v1", 8080)))),
+			gateway:   "same-namespace",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("http", 1)},
+			routes:    []routeWant{accepted(infraNS, "request-header-modifier")},
+			served: func(c *cluster) *ir.Gateway {
+				source := func(idx int) ir.RuleSource { return c.source(infraNS, "request-header-modifier", idx) }
+				modifies := func(modifier ir.HeaderModifier) ir.Filter { return ir.Filter{RequestHeaders: &modifier} }
+				return sameNamespaceRules(
+					servedRule(source(0), anyHost, []ir.Match{matchPrefix("/set")}, v1,
+						modifies(ir.HeaderModifier{Set: irHeaders("X-Header-Set", "set-overwrites-values")})),
+					servedRule(source(1), anyHost, []ir.Match{matchPrefix("/add")}, v1,
+						modifies(ir.HeaderModifier{Add: irHeaders("X-Header-Add", "add-appends-values")})),
+					servedRule(source(2), anyHost, []ir.Match{matchPrefix("/remove")}, v1,
+						modifies(ir.HeaderModifier{Remove: []string{"X-Header-Remove"}})),
+					servedRule(source(3), anyHost, []ir.Match{matchPrefix("/multiple")}, v1,
+						modifies(ir.HeaderModifier{
+							Set: irHeaders("X-Header-Set-1", "header-set-1", "X-Header-Set-2", "header-set-2"),
+							Add: irHeaders("X-Header-Add-1", "header-add-1", "X-Header-Add-2", "header-add-2",
+								"X-Header-Add-3", "header-add-3"),
+							Remove: []string{"X-Header-Remove-1", "X-Header-Remove-2"},
+						})),
+					servedRule(source(4), anyHost, []ir.Match{matchPrefix("/case-insensitivity")}, v1,
+						modifies(ir.HeaderModifier{
+							Set:    irHeaders("X-Header-Set", "header-set"),
+							Add:    irHeaders("X-Header-Add", "header-add"),
+							Remove: []string{"X-Header-Remove"},
+						})))
 			},
 		},
 	})

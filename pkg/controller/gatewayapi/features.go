@@ -11,14 +11,23 @@ import (
 // conformance suite takes it as --supported-features.
 //
 // an extended feature is listed only once the v1.7.0 suite passes its tests.
+// HTTPRoutePathRedirect is left out: a praxis redirect cannot replace a
+// matched prefix.
 var supportedFeatures = []features.FeatureName{
 	features.SupportGateway,
 	features.SupportGatewayHTTPListenerIsolation,
 	features.SupportGatewayPort8080,
 	features.SupportHTTPRoute,
+	features.SupportHTTPRoute307RedirectStatusCode,
+	features.SupportHTTPRoute308RedirectStatusCode,
+	features.SupportHTTPRouteHostRewrite,
 	features.SupportHTTPRouteMethodMatching,
 	features.SupportHTTPRouteNamedRouteRule,
 	features.SupportHTTPRouteParentRefPort,
+	features.SupportHTTPRoutePathRewrite,
+	features.SupportHTTPRoutePortRedirect,
+	features.SupportHTTPRouteResponseHeaderModification,
+	features.SupportHTTPRouteSchemeRedirect,
 }
 
 func SupportedFeatures() []features.FeatureName {

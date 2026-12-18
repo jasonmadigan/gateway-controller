@@ -352,8 +352,8 @@ func servedListener(name, hostname string, rules ...ir.Rule) ir.Listener {
 	return ir.Listener{Name: name, Hostname: hostname, Rules: rules}
 }
 
-func servedRule(source ir.RuleSource, hostnames []string, matches []ir.Match, backend ir.Backend) ir.Rule {
-	return ir.Rule{Source: source, Hostnames: hostnames, Matches: matches, Backend: backend}
+func servedRule(source ir.RuleSource, hostnames []string, matches []ir.Match, backend ir.Backend, filters ...ir.Filter) ir.Rule {
+	return ir.Rule{Source: source, Hostnames: hostnames, Matches: matches, Filters: filters, Backend: backend}
 }
 
 // group is the endpoints behind one backendRef, on the port every base

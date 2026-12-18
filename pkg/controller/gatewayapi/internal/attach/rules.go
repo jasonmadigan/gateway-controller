@@ -16,6 +16,8 @@ import (
 )
 
 var (
+	// the schema's header name grammar, which remove lists escape
+	headerName = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 	// printable ascii with single tabs or spaces between: what the api says
 	// a header value is, which only the experimental schema enforces
 	headerValue = regexp.MustCompile(`^[!-~]+([\t ]?[!-~]+)*$`)
@@ -26,6 +28,7 @@ type ruleState struct {
 	// drop is why the rule is left out, when it is.
 	drop    *routeFinding
 	matches []ir.Match
+	filters []ir.Filter
 	backend ir.Backend
 }
 
@@ -96,11 +99,19 @@ func (w *world) rule(route *gatewayv1.HTTPRoute, idx int, refs *references) rule
 	if problem := cmp.Or(filters.problem, forward.problem, unsupportedSettings(spec)); problem != nil {
 		return ruleState{drop: problem}
 	}
+	if filters.redirect {
+		return ruleState{matches: matches, filters: filters.list}
+	}
 
 	if forward.note != "" {
 		refs.note("%s %s", field, forward.note)
 	}
-	return ruleState{matches: matches, backend: forward.backend}
+	if forward.backend.Status != 0 {
+		// nothing is forwarded, and a filter the proxy cannot express must
+		// not take the answer away with it
+		return ruleState{matches: matches, backend: forward.backend}
+	}
+	return ruleState{matches: matches, filters: filters.list, backend: forward.backend}
 }
 
 func unsupportedSettings(spec *gatewayv1.HTTPRouteRule) *routeFinding {

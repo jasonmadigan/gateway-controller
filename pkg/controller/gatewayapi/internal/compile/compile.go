@@ -28,6 +28,8 @@ const (
 	filterRouter         = "router"
 	filterLoadBalancer   = "load_balancer"
 	filterStaticResponse = "static_response"
+	filterRedirect       = "redirect"
+	filterPathRewrite    = "path_rewrite"
 
 	notFoundStatus = 404
 
@@ -142,7 +144,7 @@ func compileListeners(port *ir.Port, name string, ranks []int, markerLimit int) 
 		if err != nil {
 			return nil, err
 		}
-		pipeline, err := buildPipeline(slices.Concat(units, blockers), ranks, markerLimit)
+		pipeline, err := buildPipeline(port, slices.Concat(units, blockers), ranks, markerLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -205,14 +207,15 @@ func unservedRules(port *ir.Port, units []*unit) []Unserved {
 }
 
 type pipeline struct {
+	port  *ir.Port
 	table []route
 	// served are the units the table routes to, in source order
 	served    []*unit
 	endpoints map[*unit][]endpoint
 }
 
-func buildPipeline(units []*unit, ranks []int, markerLimit int) (*pipeline, error) {
-	built := &pipeline{endpoints: map[*unit][]endpoint{}}
+func buildPipeline(port *ir.Port, units []*unit, ranks []int, markerLimit int) (*pipeline, error) {
+	built := &pipeline{port: port, endpoints: map[*unit][]endpoint{}}
 	var admitted []*unit
 	for _, candidate := range units {
 		err := candidate.admit()
@@ -274,7 +277,8 @@ type clusterHTTP struct {
 }
 
 type staticResponseConfig struct {
-	Status int `json:"status"`
+	Status  int           `json:"status"`
+	Headers []headerValue `json:"headers,omitempty"`
 }
 
 // filter with a tag runs only for requests the load balancer sent to the
@@ -288,7 +292,10 @@ type filter struct {
 }
 
 func (p *pipeline) chains(prefix string) ([]praxisv1alpha1.ProxyFilterChain, error) {
-	routing, scoped := p.filters()
+	routing, scoped, err := p.filters()
+	if err != nil {
+		return nil, err
+	}
 	first, err := newChain(prefix+"-routing", routing)
 	if err != nil {
 		return nil, err
@@ -305,10 +312,10 @@ func (p *pipeline) chains(prefix string) ([]praxisv1alpha1.ProxyFilterChain, err
 }
 
 // filters returns the routing filters, then the scoped ones
-func (p *pipeline) filters() ([]filter, []filter) {
+func (p *pipeline) filters() ([]filter, []filter, error) {
 	if len(p.table) == 0 {
 		// praxis takes no empty router, and no route means no match
-		return []filter{{name: "not-found", kind: filterStaticResponse, config: staticResponseConfig{Status: notFoundStatus}}}, nil
+		return []filter{{name: "not-found", kind: filterStaticResponse, config: staticResponseConfig{Status: notFoundStatus}}}, nil, nil
 	}
 	router := routerConfig{MultiLevelSubdomainMatching: true, Routes: make([]routerRoute, 0, len(p.table))}
 	markers := headersConfig{}
@@ -324,7 +331,11 @@ func (p *pipeline) filters() ([]filter, []filter) {
 		balancer.Clusters = append(balancer.Clusters, clusterConfig{
 			Name: served.name, Endpoints: p.endpoints[served], HTTP: clusterHTTP{ApplicationProtocol: served.name},
 		})
-		scoped = append(scoped, ruleFilters(served)...)
+		filters, err := ruleFilters(served, p.port)
+		if err != nil {
+			return nil, nil, fmt.Errorf("rule %d of %s: %w", served.source.Index, served.route, err)
+		}
+		scoped = append(scoped, filters...)
 	}
 	var routing []filter
 	if len(markers.RequestSet) > 0 {
@@ -335,7 +346,7 @@ func (p *pipeline) filters() ([]filter, []filter) {
 		filter{name: "router", kind: filterRouter, config: router},
 		filter{name: "load-balancer", kind: filterLoadBalancer, config: balancer},
 	)
-	return routing, scoped
+	return routing, scoped, nil
 }
 
 // methodCarriers set the method header the routes ask for, each only for
@@ -408,11 +419,52 @@ func (r *route) native() routerRoute {
 	return native
 }
 
-// ruleFilters are the filters scoped to a rule
-func ruleFilters(scoped *unit) []filter {
+// ruleFilters are the filters scoped to a rule, in the rule's order: a
+// redirect answers alone, and a direct answer carries the response header
+// changes itself, as praxis runs no response filter on an answer it makes
+func ruleFilters(scoped *unit, port *ir.Port) ([]filter, error) {
+	if redirect := scoped.redirect(); redirect != nil {
+		location, err := redirectLocation(scoped.rule, redirect, port)
+		if err != nil {
+			return nil, err
+		}
+		return []filter{{
+			name: scoped.name + "-redirect", kind: filterRedirect, tag: scoped.name,
+			config: redirectConfig{Status: redirectStatus(redirect), Location: location},
+		}}, nil
+	}
 	if status := scoped.rule.Backend.Status; status != 0 {
 		answer := staticResponseConfig{Status: status}
-		return []filter{{name: scoped.name + "-status", kind: filterStaticResponse, config: answer, tag: scoped.name}}
+		for at := range scoped.rule.Filters {
+			if from := scoped.rule.Filters[at].ResponseHeaders; from != nil {
+				mod := newModifier(from)
+				answer.Headers = append(answer.Headers, headerValues(slices.Concat(mod.set, mod.add))...)
+			}
+		}
+		return []filter{{name: scoped.name + "-status", kind: filterStaticResponse, config: answer, tag: scoped.name}}, nil
 	}
-	return nil
+	var filters []filter
+	for at := range scoped.rule.Filters {
+		from := &scoped.rule.Filters[at]
+		var config headersConfig
+		suffix := "-request-headers"
+		switch {
+		case from.RequestHeaders != nil:
+			config = requestHeaders(from.RequestHeaders)
+		case from.ResponseHeaders != nil:
+			config, suffix = responseHeaders(from.ResponseHeaders), "-response-headers"
+		case from.Rewrite != nil:
+			if rewrite := pathRewrite(scoped.rule, from.Rewrite.Path); rewrite != nil {
+				filters = append(filters, filter{name: scoped.name + "-path", kind: filterPathRewrite, config: rewrite, tag: scoped.name})
+			}
+			// a filter's own order with a header modifier's host decides which host is sent
+			if from.Rewrite.Hostname != "" {
+				config, suffix = headersConfig{RequestSet: []headerValue{{Name: headerHost, Value: from.Rewrite.Hostname}}}, "-host"
+			}
+		}
+		if !config.empty() {
+			filters = append(filters, filter{name: scoped.name + suffix, kind: filterHeaders, config: config, tag: scoped.name})
+		}
+	}
+	return filters, nil
 }

@@ -2,6 +2,7 @@ package compile
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"slices"
 
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
@@ -20,4 +21,12 @@ func ruleOutcome(rule *ir.Rule) outcome {
 	}
 	slices.Sort(endpoints)
 	return outcome{endpoints: slices.Compact(endpoints)}
+}
+
+func randomSubset[T any](rng *rand.Rand, pool []T, size int) []T {
+	picked := make([]T, 0, size)
+	for _, at := range rng.Perm(len(pool))[:size] {
+		picked = append(picked, pool[at])
+	}
+	return picked
 }

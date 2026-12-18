@@ -224,6 +224,12 @@ func TestCompileDirectAnswers(t *testing.T) {
 func TestCompileUnserved(t *testing.T) {
 	t.Parallel()
 
+	filtered := func(filters ...ir.Filter) ir.Rule {
+		rule := testRule("bad", prefix("/"))
+		rule.Filters = filters
+		return rule
+	}
+	set := func(name, value string) []ir.Header { return []ir.Header{{Name: name, Value: value}} }
 	manyEndpoints := ir.EndpointGroup{Weight: 1}
 	for number := range maxClusterEndpoints + 1 {
 		manyEndpoints.Endpoints = append(manyEndpoints.Endpoints, ir.Endpoint{
@@ -236,6 +242,74 @@ func TestCompileUnserved(t *testing.T) {
 		rule ir.Rule
 		want string
 	}{
+		{
+			name: "a header both set and removed",
+			rule: filtered(ir.Filter{RequestHeaders: &ir.HeaderModifier{Set: set("X-A", "1"), Remove: []string{"x-a"}}}),
+			want: `the request header filter names "x-a" in more than one of set, add and remove, which Gateway API leaves unordered`,
+		},
+		{
+			name: "a header praxis strips",
+			rule: filtered(ir.Filter{ResponseHeaders: &ir.HeaderModifier{Add: set("x-praxis-route", "1")}}),
+			want: `the response header filter sets "x-praxis-route", which Praxis strips before it is sent`,
+		},
+		{
+			name: "a hop-by-hop header",
+			rule: filtered(ir.Filter{RequestHeaders: &ir.HeaderModifier{Set: set("Upgrade", "h2c")}}),
+			want: `the request header filter sets the hop-by-hop header "upgrade", which Praxis does not forward`,
+		},
+		{
+			name: "a framing header",
+			rule: filtered(ir.Filter{ResponseHeaders: &ir.HeaderModifier{Remove: []string{"Content-Length"}}}),
+			want: `the response header filter removes "content-length", which Praxis needs to frame the response`,
+		},
+		{
+			name: "a second host",
+			rule: filtered(ir.Filter{RequestHeaders: &ir.HeaderModifier{Add: set("host", "other.example")}}),
+			want: "the request header filter adds a second Host, which no request may carry",
+		},
+		{
+			name: "a value with a control character",
+			rule: filtered(ir.Filter{RequestHeaders: &ir.HeaderModifier{Set: set("x-a", "one\ntwo")}}),
+			want: `the request header filter gives "x-a" a value with a control character, which Praxis refuses`,
+		},
+		{
+			name: "a redirect with a status praxis does not give",
+			rule: filtered(ir.Filter{Redirect: &ir.Redirect{StatusCode: 303}}),
+			want: "Praxis redirects with 301, 302, 307 or 308, not 303",
+		},
+		{
+			name: "a redirect replacing a prefix other than the root",
+			rule: func() ir.Rule {
+				rule := testRule("bad", prefix("/old"))
+				rule.Filters = []ir.Filter{{Redirect: &ir.Redirect{Path: &ir.PathModifier{ReplacePrefixMatch: new("/new")}}}}
+				return rule
+			}(),
+			want: `Praxis cannot redirect to the path with the matched prefix "/old" replaced: its redirect has no placeholder for the rest of the path`,
+		},
+		{
+			name: "a redirect with response headers",
+			rule: filtered(ir.Filter{Redirect: &ir.Redirect{}}, ir.Filter{ResponseHeaders: &ir.HeaderModifier{Set: set("x-a", "1")}}),
+			want: "Praxis cannot change the headers of a redirect it answers",
+		},
+		{
+			name: "a rewrite to a path praxis would normalise",
+			rule: filtered(ir.Filter{Rewrite: &ir.Rewrite{Path: &ir.PathModifier{ReplaceFullPath: new("/a//b")}}}),
+			want: `Praxis would normalise the path "/a//b", which Gateway API writes as it is`,
+		},
+		{
+			name: "a rewrite to text that is no path",
+			rule: filtered(ir.Filter{Rewrite: &ir.Rewrite{Path: &ir.PathModifier{ReplaceFullPath: new("/a b")}}}),
+			want: `"/a b" holds characters a URI path cannot`,
+		},
+		{
+			name: "a rewrite of the prefix of an exact match",
+			rule: func() ir.Rule {
+				rule := testRule("bad", exact("/a"))
+				rule.Filters = []ir.Filter{{Rewrite: &ir.Rewrite{Path: &ir.PathModifier{ReplacePrefixMatch: new("/b")}}}}
+				return rule
+			}(),
+			want: "a rewrite replaces the prefix of other than one PathPrefix match",
+		},
 		{
 			name: "a header praxis keeps for itself",
 			rule: testRule("bad", prefix("/", "x-praxis-gw-pad-1=1")),
@@ -512,6 +586,7 @@ func TestCompileSameRuleOnTwoListeners(t *testing.T) {
 	// nil and empty lists are the same rule
 	plain := testRule("web", prefix("/"))
 	empty := testRule("web", prefix("/"))
+	empty.Filters = []ir.Filter{}
 	empty.Matches[0].Headers = []ir.HeaderMatch{}
 	gw := &ir.Gateway{Ports: []ir.Port{{Number: 80, Protocol: ir.ProtocolHTTP, Listeners: []ir.Listener{
 		{Name: "one", Rules: []ir.Rule{plain}},

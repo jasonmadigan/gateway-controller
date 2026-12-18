@@ -113,6 +113,7 @@ func mergeRule(known *unit, rule *ir.Rule) (*unit, error) {
 	if known != nil {
 		if !known.source.Created.Equal(rule.Source.Created) ||
 			!equality.Semantic.DeepEqual(known.rule.Matches, rule.Matches) ||
+			!equality.Semantic.DeepEqual(known.rule.Filters, rule.Filters) ||
 			!equality.Semantic.DeepEqual(known.rule.Backend, rule.Backend) {
 			return nil, errors.New("differs between listeners of one port in more than its hostnames")
 		}
@@ -172,7 +173,20 @@ func (u *unit) attach(listener int, hostnames []string) error {
 	return nil
 }
 
+// redirect is the rule's redirect, which answers in place of its backend
+func (u *unit) redirect() *ir.Redirect {
+	for at := range u.rule.Filters {
+		if u.rule.Filters[at].Redirect != nil {
+			return u.rule.Filters[at].Redirect
+		}
+	}
+	return nil
+}
+
 func (u *unit) admit() error {
+	if err := admitFilters(u.rule); err != nil {
+		return err
+	}
 	for number := range u.rule.Matches {
 		if err := admitMatch(&u.rule.Matches[number]); err != nil {
 			return err

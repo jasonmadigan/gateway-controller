@@ -24,7 +24,7 @@ const (
 	maxPort = 65535
 )
 
-// a cluster may not be empty, so one that only answers gets an
+// a cluster may not be empty, so one that only answers or redirects gets an
 // address that is never dialled: the filter scoped to it replies first
 var placeholderEndpoint = netip.MustParseAddrPort("192.0.2.1:9")
 
@@ -54,6 +54,8 @@ func (e endpoint) MarshalJSON() ([]byte, error) {
 func (u *unit) endpoints() ([]endpoint, error) {
 	backend := &u.rule.Backend
 	switch {
+	case u.redirect() != nil:
+		return []endpoint{{address: placeholderEndpoint, weight: 1}}, nil
 	case backend.Status == 0 && len(backend.Groups) == 0:
 		return nil, errors.New("backend has neither a status nor endpoints")
 	case backend.Status == 0:

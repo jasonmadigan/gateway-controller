@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -13,8 +14,8 @@ import (
 // a model of how praxis v0.8.0 (git c3d2ae3) runs the filters this package
 // emits, after its source under crates/: the router in
 // filter/src/builtins/http/traffic_management/router (mod.rs, matching.rs)
-// and filter/src/path_match.rs; the headers and static_response
-// filters under filter/src/builtins/http; filter/src/pipeline/http.rs
+// and filter/src/path_match.rs; the headers, redirect, static_response and
+// path_rewrite filters under filter/src/builtins/http; filter/src/pipeline/http.rs
 // and filter/src/condition/request.rs for how a pipeline and its conditions
 // run; and protocol/src/http/pingora/handler/request_filter/pipeline.rs for
 // when request header changes apply. it reads only the emitted spec, so it
@@ -23,8 +24,10 @@ import (
 // request has header names in any case, one value each
 type request struct {
 	// host is the Host header as sent, and empty when there is none
-	host    string
-	path    string
+	host string
+	path string
+	// query follows the path after a "?" when it is not empty
+	query   string
 	headers map[string]string
 	// method is GET when empty
 	method string
@@ -56,6 +59,23 @@ type modelFilter struct {
 	router   *modelRouter
 	clusters []modelCluster
 	status   int
+	// answer is the headers of a static response
+	answer []modelHeader
+	// location is a redirect's template
+	location string
+	rewrite  *modelRewrite
+}
+
+// modelRewrite is a path_rewrite filter: exactly one operation
+type modelRewrite struct {
+	StripPrefix *string `json:"strip_prefix"`
+	AddPrefix   *string `json:"add_prefix"`
+	Replace     *struct {
+		Pattern     string `json:"pattern"`
+		Replacement string `json:"replacement"`
+	} `json:"replace"`
+	AllowRewriteOverride bool `json:"allow_rewrite_override"`
+	pattern              *regexp.Regexp
 }
 
 // modelHeaders is a headers filter's config
@@ -159,6 +179,18 @@ func decodeFilter(entry *praxisv1alpha1.FilterEntry) (modelFilter, error) {
 		if err = strictDecode(raw, &config); err == nil {
 			filter.clusters, err = decodeClusters(config.Clusters)
 		}
+	case "path_rewrite":
+		filter.rewrite = &modelRewrite{}
+		if err = strictDecode(raw, filter.rewrite); err == nil {
+			err = filter.rewrite.compile()
+		}
+	case "redirect":
+		var config struct {
+			Status   int    `json:"status"`
+			Location string `json:"location"`
+		}
+		err = strictDecode(raw, &config)
+		filter.status, filter.location = config.Status, config.Location
 	case "static_response":
 		var config struct {
 			Status  int           `json:"status"`
@@ -166,7 +198,7 @@ func decodeFilter(entry *praxisv1alpha1.FilterEntry) (modelFilter, error) {
 			Body    *string       `json:"body"`
 		}
 		err = strictDecode(raw, &config)
-		filter.status = config.Status
+		filter.status, filter.answer = config.Status, config.Headers
 	default:
 		err = fmt.Errorf("type %q, which the model does not know", filter.kind)
 	}
@@ -243,6 +275,15 @@ func (block headerBlock) values(name string) []string {
 	return values
 }
 
+func (block headerBlock) without(names ...string) headerBlock {
+	return slices.DeleteFunc(slices.Clone(block), func(line headerLine) bool { return slices.Contains(names, line.name) })
+}
+
+// replaced is http.HeaderMap's insert: the value in place of every line of the name
+func (block headerBlock) replaced(name, value string) headerBlock {
+	return append(block.without(name), headerLine{name: name, value: value})
+}
+
 // requestBlock is the header block a request arrives with
 func (req request) block() headerBlock {
 	var block headerBlock
@@ -256,13 +297,20 @@ func (req request) block() headerBlock {
 }
 
 // exchange is what praxis does with a request: answer it, or send it to an
-// upstream
+// upstream with a header block, and run some filters on the response
 type exchange struct {
-	// status is set when praxis answers
+	// status is set when praxis answers, with the answer's headers
 	status int
+	answer headerBlock
 	// cluster is where praxis forwards otherwise
 	cluster   string
 	endpoints []string
+	upstream  headerBlock
+	// rewritten is the path a rewrite left, which the upstream gets in the request's
+	rewritten *string
+	// responders are the filters whose request hook ran, which run on the
+	// response last first
+	responders []*modelFilter
 }
 
 // pendingRequest is the request header changes filters queue, which praxis
@@ -331,6 +379,14 @@ func lastLine(lines []headerLine, name string) int {
 	return -1
 }
 
+func (pending *pendingRequest) apply(block headerBlock) headerBlock {
+	block = block.without(pending.remove...)
+	for _, line := range slices.Concat(pending.set, pending.extras) {
+		block = block.replaced(line.name, line.value)
+	}
+	return block
+}
+
 // run takes a request through the pipeline as praxis would
 func run(filters []modelFilter, req request) (exchange, error) {
 	received := req.block()
@@ -349,6 +405,7 @@ func run(filters []modelFilter, req request) (exchange, error) {
 		switch filter.kind {
 		case "headers":
 			pending.queue(&filter.headers, received)
+			ran.responders = append(ran.responders, filter)
 		case "router":
 			picked, err := filter.router.pick(req, pending)
 			if err != nil {
@@ -367,15 +424,173 @@ func run(filters []modelFilter, req request) (exchange, error) {
 			for _, member := range filter.clusters[at].members {
 				ran.endpoints = append(ran.endpoints, member.Address)
 			}
+		case "path_rewrite":
+			// a later rewrite that changes the path overwrites an earlier one
+			if rewritten, changed := filter.rewrite.apply(req.path); changed {
+				ran.rewritten = &rewritten
+			}
+		case "redirect":
+			return redirectAnswer(filter, req), nil
 		case "static_response":
 			answer := exchange{status: filter.status}
+			for _, header := range filter.answer {
+				answer.answer = append(answer.answer, headerLine{name: asciiLower(header.Name), value: header.Value})
+			}
 			return answer, nil
 		}
 	}
 	if !balanced {
 		return exchange{}, fmt.Errorf("pipeline ended without an answer or a cluster")
 	}
+	ran.upstream = stripForwarding(pending.apply(received), requestHopByHop)
 	return ran, nil
+}
+
+func (rewrite *modelRewrite) compile() error {
+	operations := 0
+	for _, set := range []bool{rewrite.StripPrefix != nil, rewrite.AddPrefix != nil, rewrite.Replace != nil} {
+		if set {
+			operations++
+		}
+	}
+	if operations != 1 {
+		return fmt.Errorf("path_rewrite with %d operations", operations)
+	}
+	if rewrite.Replace != nil {
+		var err error
+		rewrite.pattern, err = regexp.Compile(rewrite.Replace.Pattern)
+		return err
+	}
+	return nil
+}
+
+// apply rewrites the original path as path_rewrite does, normalising a path it
+// changes; a regex replaces its first match only
+func (rewrite *modelRewrite) apply(path string) (string, bool) {
+	rewritten := path
+	switch {
+	case rewrite.StripPrefix != nil:
+		rest, found := strings.CutPrefix(path, *rewrite.StripPrefix)
+		switch {
+		case !found:
+		case rest == "":
+			rewritten = "/"
+		case strings.HasPrefix(rest, "/"):
+			rewritten = rest
+		}
+	case rewrite.AddPrefix != nil:
+		rewritten = strings.TrimRight(*rewrite.AddPrefix, "/") + path
+	default:
+		if at := rewrite.pattern.FindStringSubmatchIndex(path); at != nil {
+			expanded := rewrite.pattern.ExpandString(nil, rewrite.Replace.Replacement, path, at)
+			rewritten = path[:at[0]] + string(expanded) + path[at[1]:]
+		}
+	}
+	if rewritten == path {
+		return path, false
+	}
+	return normalisedPath(rewritten), true
+}
+
+// uri is the request target an upstream receives: the rewritten path, or the
+// request's, with the request's query
+func (ran exchange) uri(req request) string {
+	path := req.path
+	if ran.rewritten != nil {
+		path = *ran.rewritten
+	}
+	if req.query != "" {
+		return path + "?" + req.query
+	}
+	return path
+}
+
+// redirectAnswer fills a redirect's template: the path normalised, then the
+// query, then the host without its port, which must be usable when the
+// template asks for it
+func redirectAnswer(filter *modelFilter, req request) exchange {
+	host, _, _ := strings.Cut(req.host, ":")
+	if strings.HasPrefix(req.host, "[") {
+		host = req.host[:strings.Index(req.host, "]")+1]
+	}
+	usable := host != ""
+	for at := range len(host) {
+		usable = usable && (isAlphanumeric(host[at]) || strings.IndexByte("-._[]:%", host[at]) >= 0)
+	}
+	if strings.Contains(filter.location, "${host}") && !usable {
+		return exchange{status: 400}
+	}
+	location := strings.ReplaceAll(filter.location, "${path}", strings.ReplaceAll(normalisedPath(req.path), "\\", "%5C"))
+	query := ""
+	if req.query != "" {
+		query = "?" + req.query
+	}
+	location = strings.ReplaceAll(location, "${query}", query)
+	if usable {
+		location = strings.ReplaceAll(location, "${host}", host)
+	}
+	scheme := "http"
+	if proto, found := req.header("x-forwarded-proto"); found && strings.EqualFold(proto, "https") {
+		scheme = "https"
+	}
+	location = strings.ReplaceAll(location, "${scheme}", scheme)
+	return exchange{status: filter.status, answer: headerBlock{{name: "location", value: location}}}
+}
+
+// normalisedPath is a path as praxis normalises one it puts in a redirect:
+// only when it has empty or dot segments, which are then dropped
+func normalisedPath(path string) string {
+	if strings.HasPrefix(path, "/") && !strings.Contains(path, "//") && !strings.Contains(path, "/./") &&
+		!strings.Contains(path, "/../") && !strings.HasSuffix(path, "/.") && !strings.HasSuffix(path, "/..") {
+		return path
+	}
+	var segments []string
+	for segment := range strings.SplitSeq(path, "/") {
+		switch segment {
+		case "", ".":
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+		default:
+			segments = append(segments, segment)
+		}
+	}
+	return "/" + strings.Join(segments, "/")
+}
+
+// stripForwarding drops what praxis never forwards: hop-by-hop headers and
+// those under its reserved prefixes
+func stripForwarding(block headerBlock, hopByHop []string) headerBlock {
+	return slices.DeleteFunc(block, func(line headerLine) bool {
+		return slices.Contains(hopByHop, line.name) || slices.ContainsFunc(reservedHeaderPrefixes, func(prefix string) bool {
+			return strings.HasPrefix(line.name, prefix)
+		})
+	})
+}
+
+// respond is the header block a client gets for an upstream's response: each
+// headers filter that ran removes, adds a line, then sets, last filter first
+func (ran exchange) respond(backend headerBlock) headerBlock {
+	block := stripForwarding(slices.Clone(backend), responseHopByHop)
+	for _, filter := range slices.Backward(ran.responders) {
+		block = block.without(lowered(filter.headers.ResponseRemove)...)
+		for _, header := range filter.headers.ResponseAdd {
+			block = append(block, headerLine{name: asciiLower(header.Name), value: header.Value})
+		}
+		for _, header := range filter.headers.ResponseSet {
+			block = block.replaced(asciiLower(header.Name), header.Value)
+		}
+	}
+	return stripForwarding(block, responseHopByHop)
+}
+
+func lowered(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		out = append(out, asciiLower(name))
+	}
+	return out
 }
 
 // length is the path length the router sorts and ranks a route by: a prefix

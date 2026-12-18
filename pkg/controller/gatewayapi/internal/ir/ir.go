@@ -45,6 +45,8 @@ type Rule struct {
 	Hostnames []string
 	// Matches are ORed and never empty.
 	Matches []Match
+	// Filters keep the order the route gives them.
+	Filters []Filter
 	Backend Backend
 }
 
@@ -87,8 +89,53 @@ type HeaderMatch struct {
 	Value string
 }
 
+// Filter is one HTTPRoute filter. Exactly one field is set.
+type Filter struct {
+	RequestHeaders  *HeaderModifier
+	ResponseHeaders *HeaderModifier
+	Redirect        *Redirect
+	Rewrite         *Rewrite
+}
+
+// HeaderModifier sets, adds and removes headers.
+type HeaderModifier struct {
+	Set    []Header
+	Add    []Header
+	Remove []string
+}
+
+// Header is a header name and value.
+type Header struct {
+	Name  string
+	Value string
+}
+
+// Redirect answers with a redirect in place of forwarding.
+type Redirect struct {
+	// Scheme and Hostname are empty, and Port zero, where the request's own apply.
+	Scheme   string
+	Hostname string
+	Port     int32
+	Path     *PathModifier
+	// StatusCode is the HTTP status of the redirect.
+	StatusCode int
+}
+
+// Rewrite changes the request before it is forwarded.
+type Rewrite struct {
+	// Hostname is empty when the Host header is left alone.
+	Hostname string
+	Path     *PathModifier
+}
+
+// PathModifier replaces the whole path or the matched prefix. Exactly one field is set.
+type PathModifier struct {
+	ReplaceFullPath    *string
+	ReplacePrefixMatch *string
+}
+
 // Backend is where a rule's requests go. A rule is answered in exactly one
-// way: a non-zero Status is answered
+// way: a Redirect filter redirects, else a non-zero Status is answered
 // directly, else requests are forwarded to Groups.
 type Backend struct {
 	// Status is answered directly, with nothing forwarded, when not zero.

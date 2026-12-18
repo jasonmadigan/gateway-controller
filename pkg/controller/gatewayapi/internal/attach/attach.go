@@ -188,6 +188,7 @@ func (s *routeState) rulesOn(listener *listenerState) []ir.Rule {
 			},
 			Hostnames: effectiveHostnames(listener.hostname, s.spec.Spec.Hostnames),
 			Matches:   cloneMatches(rule.matches),
+			Filters:   cloneFilters(rule.filters),
 			Backend:   cloneBackend(rule.backend),
 		})
 	}
@@ -198,6 +199,49 @@ func cloneMatches(matches []ir.Match) []ir.Match {
 	cloned := slices.Clone(matches)
 	for idx := range cloned {
 		cloned[idx].Headers = slices.Clone(cloned[idx].Headers)
+	}
+	return cloned
+}
+
+func cloneFilters(filters []ir.Filter) []ir.Filter {
+	cloned := slices.Clone(filters)
+	for idx := range cloned {
+		filter := &cloned[idx]
+		filter.RequestHeaders = cloneModifier(filter.RequestHeaders)
+		filter.ResponseHeaders = cloneModifier(filter.ResponseHeaders)
+		if filter.Redirect != nil {
+			filter.Redirect = new(*filter.Redirect)
+			filter.Redirect.Path = clonePath(filter.Redirect.Path)
+		}
+		if filter.Rewrite != nil {
+			filter.Rewrite = new(*filter.Rewrite)
+			filter.Rewrite.Path = clonePath(filter.Rewrite.Path)
+		}
+	}
+	return cloned
+}
+
+func cloneModifier(modifier *ir.HeaderModifier) *ir.HeaderModifier {
+	if modifier == nil {
+		return nil
+	}
+	return &ir.HeaderModifier{
+		Set:    slices.Clone(modifier.Set),
+		Add:    slices.Clone(modifier.Add),
+		Remove: slices.Clone(modifier.Remove),
+	}
+}
+
+func clonePath(path *ir.PathModifier) *ir.PathModifier {
+	if path == nil {
+		return nil
+	}
+	cloned := &ir.PathModifier{}
+	if path.ReplaceFullPath != nil {
+		cloned.ReplaceFullPath = new(*path.ReplaceFullPath)
+	}
+	if path.ReplacePrefixMatch != nil {
+		cloned.ReplacePrefixMatch = new(*path.ReplacePrefixMatch)
 	}
 	return cloned
 }

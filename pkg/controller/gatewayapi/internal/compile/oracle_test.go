@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -196,4 +197,124 @@ func oracleMoreSpecific(hostname, other string) bool {
 		return exact
 	}
 	return labels > otherLabels
+}
+
+// oracleModify is what gateway api makes of a header block under a header
+// filter, as header names to their values in order: equivalent names in one
+// list count once, the first; a remove drops every value, a set replaces
+// them, an add appends one
+func oracleModify(block headerBlock, from *ir.HeaderModifier) map[string][]string {
+	values := map[string][]string{}
+	for _, line := range block {
+		values[line.name] = append(values[line.name], line.value)
+	}
+	return oracleModifyValues(values, from)
+}
+
+func oracleModifyValues(values map[string][]string, from *ir.HeaderModifier) map[string][]string {
+	if from == nil {
+		return values
+	}
+	firsts := func(headers []ir.Header) []ir.Header {
+		var kept []ir.Header
+		for _, header := range headers {
+			if !slices.ContainsFunc(kept, func(other ir.Header) bool { return strings.EqualFold(other.Name, header.Name) }) {
+				kept = append(kept, header)
+			}
+		}
+		return kept
+	}
+	for _, name := range from.Remove {
+		delete(values, strings.ToLower(name))
+	}
+	for _, header := range firsts(from.Set) {
+		values[strings.ToLower(header.Name)] = []string{header.Value}
+	}
+	for _, header := range firsts(from.Add) {
+		name := strings.ToLower(header.Name)
+		values[name] = append(values[name], header.Value)
+	}
+	return values
+}
+
+// oracleRedirect is gateway api's redirect for a request a rule took through
+// one of its matches, on a listener of a port: the status, 302 unless given;
+// the scheme given or the listener's; the hostname given or the request's; the
+// port given, else the given scheme's, else the listener's, written only where
+// it is not the scheme's own; the path as given, or the request's with the
+// matched prefix replaced as the api's table has it, or as it is; the query
+func oracleRedirect(redirect *ir.Redirect, matched ir.PathMatch, port *ir.Port, req request) (int, string) {
+	status := redirect.StatusCode
+	if status == 0 {
+		status = 302
+	}
+	scheme := redirect.Scheme
+	if scheme == "" {
+		scheme = map[ir.Protocol]string{ir.ProtocolHTTP: "http"}[port.Protocol]
+	}
+	host := redirect.Hostname
+	if host == "" {
+		host = req.host
+		if at := strings.LastIndex(host, ":"); at >= 0 && !strings.HasSuffix(host, "]") {
+			host = host[:at]
+		}
+	}
+	number := redirect.Port
+	if number == 0 {
+		number = map[string]int32{"http": 80, "https": 443, "": port.Number}[redirect.Scheme]
+	}
+	if (scheme != "http" || number != 80) && (scheme != "https" || number != 443) {
+		host += fmt.Sprintf(":%d", number)
+	}
+	path := req.path
+	switch {
+	case redirect.Path == nil:
+	case redirect.Path.ReplaceFullPath != nil:
+		path = *redirect.Path.ReplaceFullPath
+	default:
+		prefix := strings.TrimSuffix(matched.Value, "/")
+		path = strings.TrimSuffix(*redirect.Path.ReplacePrefixMatch, "/") + path[len(prefix):]
+		if path == "" {
+			path = "/"
+		}
+	}
+	location := scheme + "://" + host + path
+	if req.query != "" {
+		location += "?" + req.query
+	}
+	return status, location
+}
+
+// oracleForward is what gateway api forwards a request with under a rule's
+// filters, in their order: the request's headers changed by a header filter,
+// its host replaced by a rewrite, its path replaced whole or past the matched
+// prefix as the api's table has it; the query kept
+func oracleForward(rule *ir.Rule, matched ir.PathMatch, req request) (string, map[string][]string) {
+	values := oracleModify(req.block(), nil)
+	path := req.path
+	for _, filter := range rule.Filters {
+		switch {
+		case filter.RequestHeaders != nil:
+			values = oracleModifyValues(values, filter.RequestHeaders)
+		case filter.Rewrite != nil:
+			if filter.Rewrite.Hostname != "" {
+				values["host"] = []string{filter.Rewrite.Hostname}
+			}
+			switch modifier := filter.Rewrite.Path; {
+			case modifier == nil:
+			case modifier.ReplaceFullPath != nil:
+				path = *modifier.ReplaceFullPath
+			default:
+				prefix := strings.TrimSuffix(matched.Value, "/")
+				path = strings.TrimSuffix(*modifier.ReplacePrefixMatch, "/") + req.path[len(prefix):]
+				if path == "" {
+					path = "/"
+				}
+			}
+		}
+	}
+	if req.query != "" {
+		path += "?" + req.query
+	}
+	return path, values
 }

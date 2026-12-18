@@ -64,8 +64,6 @@ func decisionRoute(rules ...gatewayv1.HTTPRouteRule) *gatewayv1.HTTPRoute {
 }
 
 // fallback is how the decision route's last rule is served.
-//
-//nolint:unparam // the fallback follows the decision's own rules, though every decision here has one
 func fallback(c *cluster, rules int) ir.Rule {
 	return servedRule(c.source(infraNS, "decision", rules), anyHost, []ir.Match{matchPrefix("/fallback")},
 		forwardTo(group(1, infraV2...)))
@@ -189,8 +187,18 @@ func TestUnservableRules(t *testing.T) {
 			rule(backend("infra-backend-v1", 8080, headerFilter(gatewayv1.HTTPHeaderFilter{
 				Set: setHeaders("X-Backend", "one"),
 			})))),
+		dropped("two actions on one header", "filters[0]: more than one action on header x-header",
+			rule(headerFilter(gatewayv1.HTTPHeaderFilter{
+				Set: setHeaders("X-Header", "one"), Remove: []string{"x-header"},
+			}), v1)),
+		dropped("a header value no request can carry", "filters[0]: the value given for header X-Header is not a header value",
+			rule(headerFilter(gatewayv1.HTTPHeaderFilter{Add: setHeaders("X-Header", "one\r\ntwo")}), v1)),
+		dropped("a header to remove that no request can carry", `filters[0]: "X Header" is not a header name`,
+			rule(headerFilter(gatewayv1.HTTPHeaderFilter{Remove: []string{"X Header"}}), v1)),
 		dropped("a request timeout", "timeouts other than 0s are not supported",
 			rule(&gatewayv1.HTTPRouteTimeouts{Request: new(gatewayv1.Duration("10s"))}, v1)),
+		dropped("a redirect status this API version does not know", "filters[0]: redirect status 399 is not supported",
+			rule(requestRedirect(gatewayv1.HTTPRequestRedirectFilter{StatusCode: new(399)}))),
 
 		failsClosed("an ExtensionRef filter", "rules[0].filters[0]: example.com/Auth gatekeeper is not a filter",
 			rule(match(prefix("/guarded")), gatewayv1.HTTPRouteFilter{
@@ -248,15 +256,38 @@ func TestServedRules(t *testing.T) {
 			objects: []any{decisionRoute(
 				rule(match(prefix("/get"), gatewayv1.HTTPMethod("GET"), header("Version", "one"), header("version", "two")),
 					&gatewayv1.HTTPRouteTimeouts{Request: new(gatewayv1.Duration("0s"))},
+					gatewayv1.HTTPRouteFilter{
+						Type:                   gatewayv1.HTTPRouteFilterResponseHeaderModifier,
+						ResponseHeaderModifier: &gatewayv1.HTTPHeaderFilter{Set: setHeaders("X-Served-By", "praxis")},
+					},
+					gatewayv1.HTTPRouteFilter{Type: gatewayv1.HTTPRouteFilterURLRewrite, URLRewrite: &gatewayv1.HTTPURLRewriteFilter{
+						Hostname: new(gatewayv1.PreciseHostname("rewritten.example.com")),
+						Path: &gatewayv1.HTTPPathModifier{
+							Type: gatewayv1.PrefixMatchHTTPPathModifier, ReplacePrefixMatch: new("/prefix"),
+						},
+					}},
 					backend("infra-backend-v1", 8080)),
+				rule(match(prefix("/redirect")), requestRedirect(gatewayv1.HTTPRequestRedirectFilter{
+					Scheme: new("https"), Port: new(int32(8443)), StatusCode: new(http.StatusPermanentRedirect),
+					Path: &gatewayv1.HTTPPathModifier{Type: gatewayv1.FullPathHTTPPathModifier, ReplaceFullPath: new("/moved")},
+				})),
 			)},
 			check: func(t *testing.T, c *cluster, in *Input, out *Output) {
 				requireRoutes(t, in, out, []routeWant{accepted(infraNS, "decision")})
 				get := matchPrefix("/get", headerIs("version", "one"))
 				get.Method = "GET"
 				requireServed(t, out, sameNamespaceRules(
-					servedRule(c.source(infraNS, "decision", 0), anyHost, []ir.Match{get}, forwardTo(group(1, infraV1...))),
-					fallback(c, 1)))
+					servedRule(c.source(infraNS, "decision", 0), anyHost, []ir.Match{get}, forwardTo(group(1, infraV1...)),
+						ir.Filter{ResponseHeaders: &ir.HeaderModifier{Set: irHeaders("X-Served-By", "praxis")}},
+						ir.Filter{Rewrite: &ir.Rewrite{
+							Hostname: "rewritten.example.com", Path: &ir.PathModifier{ReplacePrefixMatch: new("/prefix")},
+						}}),
+					servedRule(c.source(infraNS, "decision", 1), anyHost, []ir.Match{matchPrefix("/redirect")}, ir.Backend{},
+						ir.Filter{Redirect: &ir.Redirect{
+							Scheme: "https", Port: 8443, StatusCode: http.StatusPermanentRedirect,
+							Path: &ir.PathModifier{ReplaceFullPath: new("/moved")},
+						}}),
+					fallback(c, 2)))
 			},
 		},
 	})

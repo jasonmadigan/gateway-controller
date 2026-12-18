@@ -4,15 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -890,6 +899,7 @@ func TestWorkload_StartupRevisionBoundary(t *testing.T) {
 			workload.Spec.Replicas = new(int32(3))
 			workload.ServicePorts = map[string]int32{"http": 80}
 			workload.ExtraLabels = map[string]string{"example.com/extra": "yes"}
+			workload.PromptConfigDelivery = true
 		}},
 		{name: "compression added to a listener", restart: true, proxy: true, change: func(workload *Workload) {
 			workload.Spec.Listeners[0].FilterChains = []string{"main", "gzip"}
@@ -1233,6 +1243,177 @@ func TestWorkload_UnreadableCertificatePublishesNothing(t *testing.T) {
 	}
 }
 
+// replicaSetPod returns a running pod as the workload's Deployment creates it, through a ReplicaSet named after it and the template hash.
+func replicaSetPod(workload *Workload, name string, annotations map[string]string) *corev1.Pod {
+	const hash = "5d8f7c9b6"
+	labels := maps.Clone(workload.Labels)
+	labels[appsv1.DefaultDeploymentUniqueLabelKey] = hash
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: workload.Namespace, Labels: labels, Annotations: annotations,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: workload.Name + "-" + hash, UID: "replicaset-uid", Controller: new(true),
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+}
+
+// podPatches returns a client builder over the objects that counts pod patches by pod name.
+func podPatches(scheme *runtime.Scheme, objects ...client.Object) (*fake.ClientBuilder, *sync.Map) {
+	var patched sync.Map
+	return proxyTestClientBuilder(scheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				count, _ := patched.LoadOrStore(obj.GetName(), new(atomic.Int32))
+				count.(*atomic.Int32).Add(1)
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}), &patched
+}
+
+// patchedPods returns the names of the pods patched so far, and forgets them.
+func patchedPods(patched *sync.Map) []string {
+	var names []string
+	patched.Range(func(name, _ any) bool {
+		names = append(names, name.(string))
+		patched.Delete(name)
+		return true
+	})
+	slices.Sort(names)
+	return names
+}
+
+// TestWorkload_PromptConfigDelivery records the config revision on each live pod of the Deployment that lacks it, and on no other.
+func TestWorkload_PromptConfigDelivery(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.PromptConfigDelivery = true
+	working := &WorkloadPublisher{Client: proxyTestClientBuilder(scheme).Build(), Scheme: scheme}
+	rendered, renderErr, err := working.Render(ctx, workload)
+	if renderErr != nil || err != nil {
+		t.Fatalf("render: %v, %v", renderErr, err)
+	}
+	current, err := computeRevision(rendered.config.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	foreign := replicaSetPod(workload, "foreign", nil)
+	foreign.OwnerReferences[0].Name = "someone-else-5d8f7c9b6"
+	terminating := replicaSetPod(workload, "terminating", nil)
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{"example.com/hold"}
+	evicted := replicaSetPod(workload, "evicted", nil)
+	evicted.Status.Phase = corev1.PodFailed
+	builder, patched := podPatches(scheme, owner, foreign, terminating, evicted,
+		replicaSetPod(workload, "current", map[string]string{configRevisionAnnotation: current}),
+		replicaSetPod(workload, "stale", map[string]string{configRevisionAnnotation: "previous"}),
+		replicaSetPod(workload, "fresh", nil),
+	)
+	cl := builder.Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+
+	publishWorkload(t, publisher, workload)
+	if got, want := patchedPods(patched), []string{"fresh", "stale"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("patched pods = %v, want %v", got, want)
+	}
+	for _, name := range []string{"current", "stale", "fresh"} {
+		pod := &corev1.Pod{}
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: workload.Namespace, Name: name}, pod); err != nil {
+			t.Fatalf("get pod %s: %v", name, err)
+		}
+		if got := pod.Annotations[configRevisionAnnotation]; got != current {
+			t.Errorf("pod %s config revision = %q, want %q", name, got, current)
+		}
+	}
+
+	publishWorkload(t, publisher, workload)
+	if got := patchedPods(patched); len(got) > 0 {
+		t.Errorf("an unchanged publish patched %v, want no pod", got)
+	}
+
+	workload.Spec.FilterChains[0].Filters[0].InlineFilter.Config = &runtime.RawExtension{Raw: []byte(`{"requests_per_second":25}`)}
+	publishWorkload(t, publisher, workload)
+	if got, want := patchedPods(patched), []string{"current", "fresh", "stale"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("a config change patched %v, want %v", got, want)
+	}
+}
+
+// TestWorkload_PromptConfigDeliveryIsOptIn leaves pods unread and untouched unless the workload asks, as for every Proxy.
+func TestWorkload_PromptConfigDeliveryIsOptIn(t *testing.T) {
+	t.Parallel()
+
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	var podCalls atomic.Int32
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner, replicaSetPod(workload, "fresh", nil)).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				podCalls.Add(1)
+			}
+			return c.List(ctx, list, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				podCalls.Add(1)
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+	publishWorkload(t, &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}, workload)
+	if podCalls.Load() != 0 {
+		t.Errorf("pod lists and patches = %d, want none", podCalls.Load())
+	}
+}
+
+// TestWorkload_PromptConfigDeliveryFailure reports a failed patch as a publish error, after patching the other pods.
+func TestWorkload_PromptConfigDeliveryFailure(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.PromptConfigDelivery = true
+	patchFailed := errors.New("patch failed")
+	var patched atomic.Int32
+	cl := proxyTestClientBuilder(scheme).
+		WithObjects(owner, replicaSetPod(workload, "a-refuses", nil), replicaSetPod(workload, "b-gone", nil), replicaSetPod(workload, "c-accepts", nil)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				// the list is in name order, so the failure comes before the pod that accepts
+				switch obj.GetName() {
+				case "a-refuses":
+					return patchFailed
+				case "b-gone":
+					return apierrors.NewNotFound(corev1.Resource("pods"), "b-gone")
+				}
+				patched.Add(1)
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered, renderErr, err := publisher.Render(ctx, workload)
+	if renderErr != nil || err != nil {
+		t.Fatalf("render: %v, %v", renderErr, err)
+	}
+
+	_, err = publisher.Publish(ctx, workload, rendered)
+	if !errors.Is(err, patchFailed) {
+		t.Fatalf("publish = %v, want the failed patch", err)
+	}
+	if strings.Contains(err.Error(), "b-gone") {
+		t.Errorf("publish = %v, want a pod deleted since the list left out", err)
+	}
+	if patched.Load() != 1 {
+		t.Errorf("pods patched = %d, want the one that accepts despite the failure", patched.Load())
+	}
+}
+
 // TestWorkload_DrainOnStop gives a stopping pod a preStop sleep, and a grace period that keeps Praxis's own after it, only when
 // the workload asks, as no Proxy does.
 func TestWorkload_DrainOnStop(t *testing.T) {
@@ -1263,6 +1444,363 @@ func TestWorkload_DrainOnStop(t *testing.T) {
 	// praxis keeps the 30 s it has today after SIGTERM, for its 5 s drain and its runtimes' shutdown
 	if grace := *deploy.Spec.Template.Spec.TerminationGracePeriodSeconds; grace != preStopWaitSeconds+defaultTerminationGracePeriod {
 		t.Errorf("grace period = %d, want the sleep and %d s after it", grace, defaultTerminationGracePeriod)
+	}
+}
+
+// TestWorkload_ServeConfigRevision renders the readiness listener in every config and in plaintext, answering revisionPath with
+// the config revision ahead of its health answer, a revision serving it leaves as it is.
+func TestWorkload_ServeConfigRevision(t *testing.T) {
+	t.Parallel()
+
+	render := func(t *testing.T, workload *Workload) (*renderedConfig, nativeConfig) {
+		t.Helper()
+		rendered, err := renderProxyConfig(t.Context(), newRenderReader(t), workload, corev1.IPv4Protocol)
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		var parsed nativeConfig
+		if err := yaml.Unmarshal([]byte(rendered.Config), &parsed); err != nil {
+			t.Fatalf("invalid YAML: %v", err)
+		}
+		return rendered, parsed
+	}
+	startup := func(t *testing.T, workload *Workload, rendered *renderedConfig) string {
+		t.Helper()
+		revision, err := (&WorkloadPublisher{}).startupRevision(t.Context(), workload, &RenderedWorkload{config: rendered})
+		if err != nil {
+			t.Fatalf("startup revision: %v", err)
+		}
+		return revision
+	}
+
+	// off, as for every Proxy: the spec listener answers the probe on the IPv4 wildcard, and nothing serves a revision. the
+	// workload rolls only for startup settings, as a gateway's does, so its startup revision sees the listener serving it adds
+	workload, _ := nonProxyWorkload()
+	workload.RollOnlyForStartupSettings = true
+	workload.Spec.Listeners[0].TLS = &praxisv1alpha1.ListenerTLS{CertificateRef: praxisv1alpha1.LocalReference{Name: "edge-tls"}}
+	off, parsed := render(t, workload)
+	if len(parsed.Listeners) != 1 || strings.Contains(off.Config, revisionPath) {
+		t.Errorf("rendered without serving the revision:\n%s\nwant the spec listener alone", off.Config)
+	}
+	if want, err := computeRevision(off.Config); err != nil || off.Revision != want {
+		t.Errorf("revision = %s, want the config's own %s (%v)", off.Revision, want, err)
+	}
+	offStartup := startup(t, workload, off)
+
+	workload.ServeConfigRevision = true
+	on, parsed := render(t, workload)
+	if len(parsed.Listeners) != 2 {
+		t.Fatalf("listeners = %+v, want the spec listener and the readiness listener", parsed.Listeners)
+	}
+	if readiness := parsed.Listeners[1]; readiness.Name != "readiness" || readiness.Address != "0.0.0.0:19902" || readiness.TLS != nil {
+		t.Errorf("readiness listener = %+v, want it on the primary family's wildcard, in plaintext despite the first listener's TLS", readiness)
+	}
+	wantChain := nativeChain{Name: "readiness", Filters: []map[string]any{
+		{"filter": "static_response", "status": float64(200), "body": on.Revision, "conditions": []any{
+			map[string]any{"when": map[string]any{"path": revisionPath}},
+		}},
+		{"filter": "static_response", "status": float64(200)},
+	}}
+	if chain := parsed.FilterChains[len(parsed.FilterChains)-1]; !reflect.DeepEqual(chain, wantChain) {
+		t.Errorf("readiness chain = %+v, want %+v", chain, wantChain)
+	}
+	served := regexp.MustCompile(`body: ['"]?` + on.Revision + `['"]?\n`)
+	if matches := len(served.FindAllString(on.Config, -1)); matches != 1 {
+		t.Fatalf("the revision is served %d times in\n%s\nwant once", matches, on.Config)
+	}
+	if got, err := computeRevision(served.ReplaceAllString(on.Config, "body: \"\"\n")); err != nil || got != on.Revision {
+		t.Errorf("revision of the config serving it empty = %s, want the served %s (%v)", got, on.Revision, err)
+	}
+	if on.Revision == off.Revision {
+		t.Error("serving the revision left the config's revision as it was")
+	}
+	if startup(t, workload, on) == offStartup {
+		t.Error("serving the revision left the startup revision as it was, though it adds a listener")
+	}
+	ports := buildContainerPorts(workload, corev1.IPv4Protocol)
+	if len(ports) != 2 || ports[1].Name != "readiness" || ports[1].ContainerPort != 19902 {
+		t.Errorf("container ports = %+v, want the readiness listener's declared too", ports)
+	}
+	if probe := buildReadinessProbe(workload, corev1.IPv4Protocol); probe.TCPSocket.Port.StrVal != "http" {
+		t.Errorf("readiness probe = %+v, want it on the spec listener the kubelet reaches", probe)
+	}
+
+	// a config change is a new revision, and the same config the same one
+	workload.Spec.FilterChains[0].Filters[0].InlineFilter.Config = &runtime.RawExtension{Raw: []byte(`{"requests_per_second":25}`)}
+	changed, _ := render(t, workload)
+	again, _ := render(t, workload)
+	if changed.Revision == on.Revision || again.Revision != changed.Revision || again.Config != changed.Config {
+		t.Errorf("revisions %s, %s, %s: want a new one for the change, then the same", on.Revision, changed.Revision, again.Revision)
+	}
+}
+
+// TestWorkloadPublisher_ServedRevisions reads, in parallel, what each live pod's readiness listener answers on revisionPath, and
+// reports "" for a pod that serves no revision, answers in error, does not answer in time or has no address yet.
+func TestWorkloadPublisher_ServedRevisions(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.ServeConfigRevision = true
+	rendered, renderErr, err := (&WorkloadPublisher{Client: proxyTestClientBuilder(scheme).Build(), Scheme: scheme}).Render(ctx, workload)
+	if renderErr != nil || err != nil {
+		t.Fatalf("render: %v, %v", renderErr, err)
+	}
+
+	// each stands in for a pod's readiness listener
+	answer := func(status int, body string) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != revisionPath {
+				writer.WriteHeader(http.StatusTeapot)
+				return
+			}
+			writer.WriteHeader(status)
+			if _, err := io.WriteString(writer, body); err != nil {
+				t.Errorf("answer %s: %v", r.Host, err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	hanging := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	t.Cleanup(hanging.Close)
+	listeners := map[string]*httptest.Server{
+		"10.0.0.1": answer(http.StatusOK, rendered.Revision()),
+		"10.0.0.2": answer(http.StatusOK, "older-revision"),
+		"10.0.0.3": answer(http.StatusOK, ""),
+		"10.0.0.5": answer(http.StatusServiceUnavailable, rendered.Revision()),
+		"10.0.0.6": hanging,
+		"10.0.0.7": hanging,
+		"fd00::8":  answer(http.StatusOK, rendered.Revision()),
+	}
+	var dialled sync.Map
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		dialled.Store(host, port)
+		listener, ok := listeners[host]
+		if !ok {
+			return nil, fmt.Errorf("dial %s: connection refused", address)
+		}
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, listener.Listener.Addr().String())
+	}
+
+	pod := func(name, ip string) *corev1.Pod {
+		pod := replicaSetPod(workload, name, nil)
+		pod.Status.PodIP = ip
+		return pod
+	}
+	terminating := pod("terminating", "10.0.0.1")
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{"example.com/hold"}
+	foreign := pod("foreign", "10.0.0.1")
+	foreign.OwnerReferences[0].Name = "someone-else-5d8f7c9b6"
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner, terminating, foreign,
+		pod("current", "10.0.0.1"), pod("older", "10.0.0.2"), pod("unrevised", "10.0.0.3"), pod("refusing", "10.0.0.4"),
+		pod("failing", "10.0.0.5"), pod("hanging", "10.0.0.6"), pod("also-hanging", "10.0.0.7"), pod("ipv6", "fd00::8"), pod("pending", ""),
+	).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme, dialPod: dial}
+
+	started := time.Now()
+	got, err := publisher.ServedRevisions(ctx, workload)
+	if err != nil {
+		t.Fatalf("served revisions: %v", err)
+	}
+	want := map[string]string{
+		"current": rendered.Revision(), "ipv6": rendered.Revision(), "older": "older-revision",
+		"unrevised": "", "refusing": "", "failing": "", "hanging": "", "also-hanging": "", "pending": "",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("served revisions = %v, want %v", got, want)
+	}
+	// two pods that never answer cost one timeout, not two
+	if elapsed := time.Since(started); elapsed >= 2*revisionTimeout {
+		t.Errorf("served revisions took %s, want the pods read in parallel within %s each", elapsed, revisionTimeout)
+	}
+	port := strconv.Itoa(int(readinessPort(workload.Spec)))
+	dialled.Range(func(host, got any) bool {
+		if got != port {
+			t.Errorf("dialled %s on port %s, want the readiness listener's %s", host, got, port)
+		}
+		return true
+	})
+	if _, ok := dialled.Load(""); ok {
+		t.Error("dialled the pod without an address")
+	}
+
+	// a workload that does not serve its revision is the caller's mistake, found before any pod is listed
+	unserved, _ := nonProxyWorkload()
+	if revisions, err := (&WorkloadPublisher{}).ServedRevisions(ctx, unserved); err == nil {
+		t.Errorf("served revisions without ServeConfigRevision = %v, want an error", revisions)
+	}
+	listFailed := errors.New("list failed")
+	failing := &WorkloadPublisher{Client: proxyTestClientBuilder(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return listFailed
+		},
+	}).Build(), Scheme: scheme}
+	if revisions, err := failing.ServedRevisions(ctx, workload); !errors.Is(err, listFailed) {
+		t.Errorf("served revisions with a failed list = %v, %v, want the error", revisions, err)
+	}
+}
+
+// TestWorkload_PromptAgain prompts again, repromptAfter its last prompt and up to maxConfigPrompts times, a pod that carries
+// the current revision's prompt but serves another revision, when the workload serves its revision; and records when and how
+// often each pod was prompted.
+func TestWorkload_PromptAgain(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.PromptConfigDelivery, workload.ServeConfigRevision = true, true
+	rendered, renderErr, err := (&WorkloadPublisher{Client: proxyTestClientBuilder(scheme).Build(), Scheme: scheme}).Render(ctx, workload)
+	if renderErr != nil || err != nil {
+		t.Fatalf("render: %v, %v", renderErr, err)
+	}
+	current := rendered.Revision()
+
+	answering := func(revision string) *httptest.Server {
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, r *http.Request) {
+			if _, err := io.WriteString(writer, revision); err != nil {
+				t.Errorf("answer %s: %v", r.Host, err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return server
+	}
+	older, served := answering("older-revision"), answering(current)
+	listeners := map[string]*httptest.Server{"10.0.0.1": older, "10.0.0.2": served, "10.0.0.3": older, "10.0.0.4": older, "10.0.0.5": older}
+	var dialled sync.Map
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		dialled.Store(host, true)
+		listener, ok := listeners[host]
+		if !ok {
+			return nil, fmt.Errorf("dial %s: connection refused", address)
+		}
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, listener.Listener.Addr().String())
+	}
+	start := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	prompted := func(ago time.Duration, prompts int) map[string]string {
+		return map[string]string{
+			configRevisionAnnotation: current,
+			configPromptedAnnotation: start.Add(-ago).Format(time.RFC3339Nano),
+			configPromptsAnnotation:  strconv.Itoa(prompts),
+		}
+	}
+	pod := func(name, ip string, annotations map[string]string) *corev1.Pod {
+		pod := replicaSetPod(workload, name, annotations)
+		pod.Status.PodIP = ip
+		return pod
+	}
+	builder, patched := podPatches(scheme, owner,
+		pod("behind", "10.0.0.1", prompted(3*time.Second, 1)),
+		pod("caught-up", "10.0.0.2", prompted(3*time.Second, 1)),
+		pod("too-soon", "10.0.0.3", prompted(time.Second, 1)),
+		pod("given-up", "10.0.0.4", prompted(3*time.Second, maxConfigPrompts)),
+		pod("long-ago", "10.0.0.5", prompted(promptWindow, 1)),
+		pod("silent", "10.0.0.6", prompted(3*time.Second, 1)),
+		pod("unprompted", "10.0.0.7", nil),
+		pod("stale", "10.0.0.8", map[string]string{configRevisionAnnotation: "previous"}),
+	)
+	cl := builder.Build()
+	now := start
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme, dialPod: dial, now: func() time.Time { return now }}
+	annotations := func(name string) map[string]string {
+		t.Helper()
+		pod := &corev1.Pod{}
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: workload.Namespace, Name: name}, pod); err != nil {
+			t.Fatalf("get pod %s: %v", name, err)
+		}
+		return pod.Annotations
+	}
+
+	publishWorkload(t, publisher, workload)
+	if got, want := patchedPods(patched), []string{"behind", "stale", "unprompted"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("prompted %v, want %v", got, want)
+	}
+	for _, name := range []string{"behind", "stale", "unprompted"} {
+		wantPrompts := "1"
+		if name == "behind" {
+			wantPrompts = "2"
+		}
+		if got := annotations(name); got[configRevisionAnnotation] != current || got[configPromptsAnnotation] != wantPrompts ||
+			got[configPromptedAnnotation] != start.Format(time.RFC3339Nano) {
+			t.Errorf("pod %s annotations = %v, want revision %s prompted at %s, %s times", name, got, current, start, wantPrompts)
+		}
+	}
+	// only the pods due for another prompt are asked what they serve
+	var asked []string
+	dialled.Range(func(host, _ any) bool {
+		asked = append(asked, host.(string))
+		return true
+	})
+	slices.Sort(asked)
+	if want := []string{"10.0.0.1", "10.0.0.2", "10.0.0.6"}; !reflect.DeepEqual(asked, want) {
+		t.Errorf("asked %v, want %v", asked, want)
+	}
+
+	// the pod that stays behind is prompted at most every repromptAfter, and maxConfigPrompts times in all
+	for _, step := range []struct {
+		after  time.Duration
+		prompt bool
+	}{{time.Second, false}, {time.Second, true}, {repromptAfter, true}, {repromptAfter, false}, {time.Minute, false}} {
+		now = now.Add(step.after)
+		publishWorkload(t, publisher, workload)
+		if got := patchedPods(patched); slices.Contains(got, "behind") != step.prompt {
+			t.Errorf("%s on: prompted %v, want behind prompted %t", now.Sub(start), got, step.prompt)
+		}
+	}
+	if got := annotations("behind")[configPromptsAnnotation]; got != strconv.Itoa(maxConfigPrompts) {
+		t.Errorf("behind prompted %s times, want %d", got, maxConfigPrompts)
+	}
+}
+
+// TestWorkload_PromptAgainNeedsTheRevision leaves prompt delivery as it was without ServeConfigRevision: one prompt a revision,
+// the revision alone recorded, and no pod asked what it serves.
+func TestWorkload_PromptAgainNeedsTheRevision(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.PromptConfigDelivery = true
+	behind := replicaSetPod(workload, "behind", nil)
+	behind.Status.PodIP = "10.0.0.1"
+	fresh := replicaSetPod(workload, "fresh", nil)
+	builder, patched := podPatches(scheme, owner, behind, fresh)
+	cl := builder.Build()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme, now: func() time.Time { return now },
+		dialPod: func(context.Context, string, string) (net.Conn, error) {
+			t.Error("asked a pod what it serves")
+			return nil, errors.New("not asked")
+		}}
+
+	rendered := publishWorkload(t, publisher, workload)
+	if got, want := patchedPods(patched), []string{"behind", "fresh"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("prompted %v, want %v", got, want)
+	}
+	pod := &corev1.Pod{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(behind), pod); err != nil {
+		t.Fatalf("get pod: %v", err)
+	}
+	if want := map[string]string{configRevisionAnnotation: rendered.Revision()}; !reflect.DeepEqual(pod.Annotations, want) {
+		t.Errorf("annotations = %v, want %v", pod.Annotations, want)
+	}
+	now = now.Add(repromptAfter)
+	publishWorkload(t, publisher, workload)
+	if got := patchedPods(patched); len(got) > 0 {
+		t.Errorf("prompted %v again, want none", got)
 	}
 }
 

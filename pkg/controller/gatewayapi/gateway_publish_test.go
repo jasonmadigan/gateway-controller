@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -228,6 +229,76 @@ func TestReconcileCountsOnlyTheWritesItReportsAsFailed(t *testing.T) {
 	}
 	if got := counted() - before; got != 0 {
 		t.Errorf("counted %v failures for a write that lost a race, want none", got)
+	}
+}
+
+// a write that fails while the pods are awaited says nothing of what they
+// serve: route status stays held, and the wait goes on from where it was
+func TestReconcileKeepsRouteStatusHeldThroughAFailedWrite(t *testing.T) {
+	t.Parallel()
+
+	refuses := false
+	refusal := apierrors.NewServiceUnavailable("etcd is unavailable")
+	c := workloadClient(t, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok && refuses {
+				return refusal
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}, testGateway(), testRoute(testRouteName, parentRef("edge")))
+	now := time.Unix(1700000000, 0)
+	r := gatewayReconciler(t, c, &translation{})
+	r.lagging = (&podsServing{ready: 1, lagging: []string{"edge-praxis-5d4f-x2k9q"}}).read
+	r.now = func() time.Time { return now }
+	if _, err := r.Reconcile(t.Context(), reconcileRequest()); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 0 {
+		t.Fatalf("parents = %+v before any pod serves the route", parents)
+	}
+
+	refuses = true
+	now = now.Add(time.Second)
+	if _, err := r.Reconcile(t.Context(), reconcileRequest()); !errors.Is(err, refusal) {
+		t.Fatalf("Reconcile() error = %v, want the refused read of the deployment", err)
+	}
+	requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, "DeploymentPublicationFailed",
+		gatewayv1.ListenerReasonPending)
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 0 {
+		t.Errorf("parents = %+v after a failed write, want the route's status still held", parents)
+	}
+
+	// had the wait started again, the route would be held for as long again
+	refuses = false
+	now = now.Add(servedBound)
+	if _, err := r.Reconcile(t.Context(), reconcileRequest()); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 1 {
+		t.Errorf("parents = %+v once the wait is over, want the route's", parents)
+	}
+}
+
+// a pass that could not publish may have changed what the pods load, so what
+// they were seen to serve before it is not taken as served after it
+func TestRevisionWaitsTakeNothingAsServedAfterAFailedPass(t *testing.T) {
+	t.Parallel()
+
+	var waits revisionWaits
+	start := time.Unix(1700000000, 0)
+	lagging := []string{"edge-praxis-5d4f-x2k9q"}
+	if gate := waits.observe(testGatewayKey, "r1", 1, nil, start); gate.holdRoutes {
+		t.Fatalf("gate = %+v with every pod serving r1", gate)
+	}
+	if gate := waits.observe(testGatewayKey, "r1", 1, lagging, start); gate.holdRoutes {
+		t.Fatalf("gate = %+v for a revision seen served, want nothing held", gate)
+	}
+	if gate := waits.standing(testGatewayKey, start); gate.holdRoutes {
+		t.Errorf("gate = %+v on a failed pass with no wait in progress, want nothing held", gate)
+	}
+	if gate := waits.observe(testGatewayKey, "r1", 1, lagging, start); !gate.holdRoutes {
+		t.Errorf("gate = %+v after a failed pass, want the pods looked at again", gate)
 	}
 }
 

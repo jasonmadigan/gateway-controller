@@ -55,8 +55,11 @@ type programming struct {
 	message string
 	// unserved says why each listener that is not served is not
 	unserved map[gatewayv1.SectionName]string
-	// revision is the config revision published, empty when none was
+	// revision is the config revision published, empty when none was; ready
+	// counts the ready pods, and lagging names those that do not serve it yet
 	revision string
+	ready    int
+	lagging  []string
 	// retry is set when nothing watched will tell that the cause has gone
 	retry time.Duration
 	// err is returned once the status is written, so the reconcile is retried
@@ -231,8 +234,16 @@ func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gate
 	if err != nil {
 		return programming{}, err
 	}
+	read := r.lagging
+	if read == nil {
+		read = r.laggingPods
+	}
+	ready, lagging, err := read(ctx, workload, rendered.Revision())
+	if err != nil {
+		return programming{}, fmt.Errorf("read the config revisions the pods serve: %w", err)
+	}
 
-	outcome := programming{revision: rendered.Revision()}
+	outcome := programming{revision: rendered.Revision(), ready: ready, lagging: lagging}
 	if published.PrunePending {
 		outcome.retry = prunePoll
 	}
@@ -247,6 +258,28 @@ func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gate
 			readiness.ReadyReplicas, readiness.DesiredReplicas) + stalled
 	}
 	return outcome, nil
+}
+
+// livePods reads pods through its own reader and everything else through its
+// client. the manager's client reads pods from its cache, where the first list
+// would start an informer on every pod in the cluster.
+type livePods struct {
+	client.Client
+	pods client.Reader
+}
+
+func (c livePods) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Pod); ok {
+		return c.pods.Get(ctx, key, obj, opts...)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c livePods) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.PodList); ok {
+		return c.pods.List(ctx, list, opts...)
+	}
+	return c.Client.List(ctx, list, opts...)
 }
 
 // clash reports a name another owner holds: the gateway is valid, but what it

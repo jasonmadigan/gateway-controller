@@ -28,6 +28,7 @@ import (
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/praxis"
 )
 
 const (
@@ -351,7 +352,8 @@ func workloadClient(t *testing.T, funcs interceptor.Funcs, objects ...client.Obj
 }
 
 // gatewayReconciler reads everything through the one client, as the caches
-// it has in a manager are views of the same cluster.
+// it has in a manager are views of the same cluster, and has every pod serve
+// whatever was published, as the fake client runs none.
 func gatewayReconciler(t *testing.T, c client.Client, tr *translation) *GatewayReconciler {
 	return &GatewayReconciler{
 		Client:     readsChecked{Client: c, t: t},
@@ -361,6 +363,7 @@ func gatewayReconciler(t *testing.T, c client.Client, tr *translation) *GatewayR
 		backends:   c,
 		cache:      readsChecked{Client: c, t: t, cache: true},
 		live:       c,
+		lagging:    (&podsServing{ready: 1}).read,
 	}
 }
 
@@ -498,6 +501,20 @@ func setField(t *testing.T, obj map[string]any, path string, value any) {
 		}
 	}
 	t.Fatalf("setField(%s): the path ends in a list item", path)
+}
+
+// podsServing fakes what the ready pods of a workload serve: ready of them,
+// with lagging not serving the revision asked about yet.
+type podsServing struct {
+	ready   int
+	lagging []string
+	// the revisions asked about, in order
+	asked []string
+}
+
+func (p *podsServing) read(_ context.Context, _ *praxis.Workload, revision string) (int, []string, error) {
+	p.asked = append(p.asked, revision)
+	return p.ready, p.lagging, nil
 }
 
 func reconcileRequest() ctrl.Request {

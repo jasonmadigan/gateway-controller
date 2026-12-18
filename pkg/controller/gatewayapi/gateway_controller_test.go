@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -930,6 +931,70 @@ func TestReconcilePublishesAPrivilegedPortWithSeveralCertificates(t *testing.T) 
 		gatewayv1.ListenerReasonPending)
 	if result.RequeueAfter != rotationPoll {
 		t.Errorf("requeue after %s without an address, want %s", result.RequeueAfter, rotationPoll)
+	}
+}
+
+// livePod is a running pod of the test workload's deployment.
+func livePod() *corev1.Pod {
+	labels := workloadLabels(testWorkload)
+	labels[appsv1.DefaultDeploymentUniqueLabelKey] = "5d4f"
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: testWorkload + "-5d4f-x2k9q", Namespace: testNamespace, Labels: labels,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "ReplicaSet", Name: testWorkload + "-5d4f",
+				UID: "replicaset-uid", Controller: new(true),
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+}
+
+// the manager's client reads pods from its cache, where the first list would
+// start an informer on every pod in the cluster, so the publisher must read
+// them some other way.
+func TestReconcilePromptsThePodsReadingThemDirectly(t *testing.T) {
+	t.Parallel()
+
+	direct := workloadClient(t, interceptor.Funcs{}, testGateway(), livePod())
+	cached := errors.New("pods read through the manager's client")
+	patched := 0
+	r := gatewayReconciler(t, interceptor.NewClient(direct.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				return cached
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				return cached
+			}
+			return c.List(ctx, list, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				patched++
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}), &translation{})
+	r.live = direct
+
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: testGatewayKey}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	pod := stored(t, direct, &corev1.Pod{}, client.ObjectKeyFromObject(livePod()))
+	if patched != 1 || len(pod.Annotations) == 0 {
+		t.Errorf("patched the pod %d times, annotations %v, want it prompted once", patched, pod.Annotations)
+	}
+
+	reader := livePods{Client: r.Client, pods: direct}
+	if err := reader.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{}); err != nil {
+		t.Errorf("Get() of a pod = %v, want it read directly", err)
+	}
+	if err := reader.Get(t.Context(), testWorkloadKey, &appsv1.Deployment{}); err != nil {
+		t.Errorf("Get() of a deployment = %v", err)
 	}
 }
 

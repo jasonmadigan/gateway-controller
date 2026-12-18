@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
+	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -16,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
@@ -28,10 +34,12 @@ type Workload struct {
 	Labels    map[string]string // pod labels, which the Deployment and Service select on
 	Spec      *praxisv1alpha1.ProxySpec
 
-	ServicePorts map[string]int32                 // Service port by listener name, where it is not the listener's own port
-	Certificates map[string][]ListenerCertificate // by listener name, served in place of the listener's spec TLS; several on a listener need RollOnlyForStartupSettings
-	ExtraLabels  map[string]string                // added to the metadata of every published object, never to a selector
-	DrainOnStop  bool                             // a stopping pod keeps accepting connections for preStopWaitSeconds before Praxis stops, until its endpoints are gone
+	ServicePorts         map[string]int32                 // Service port by listener name, where it is not the listener's own port
+	Certificates         map[string][]ListenerCertificate // by listener name, served in place of the listener's spec TLS; several on a listener need RollOnlyForStartupSettings
+	ExtraLabels          map[string]string                // added to the metadata of every published object, never to a selector
+	PromptConfigDelivery bool                             // after publishing, annotate each pod lacking the config revision, so its kubelet syncs the config at once; with ServeConfigRevision, again one still behind
+	ServeConfigRevision  bool                             // render the readiness listener in every config, in plaintext, also answering the config revision for ServedRevisions
+	DrainOnStop          bool                             // a stopping pod keeps accepting connections for preStopWaitSeconds before Praxis stops, until its endpoints are gone
 
 	// RollOnlyForStartupSettings has the startup revision hash what Praxis applies only when it starts: each rendered listener as it
 	// is bound, without its filter chains, whether the chains it runs hold a compression filter, the rendered admin, logging and
@@ -307,9 +315,21 @@ func (w *Workload) addExtraLabels(obj metav1.Object) {
 }
 
 // rendersReadinessListener reports whether the config carries the readiness listener: when no spec listener answers the
-// kubelet's probe on the pod IP.
+// kubelet's probe on the pod IP, and always when the workload serves its config revision there.
 func (w *Workload) rendersReadinessListener(primary corev1.IPFamily) bool {
-	return podIPListener(w.Spec, primary) == nil
+	return w.ServeConfigRevision || podIPListener(w.Spec, primary) == nil
+}
+
+// revisionPath is the path the readiness listener answers with the config revision, when the workload serves it.
+const revisionPath = "/praxis/config-revision"
+
+// revisionResponse returns the readiness chain's answer limited to revisionPath, to go ahead of the unconditional one, with the
+// config revision as its body once that is known.
+func revisionResponse(answer map[string]any) map[string]any {
+	served := maps.Clone(answer)
+	served["body"] = ""
+	served["conditions"] = []map[string]any{{"when": map[string]any{"path": revisionPath}}}
+	return served
 }
 
 // preStopWaitSeconds is how long a stopping pod of a workload with DrainOnStop keeps accepting connections before Praxis gets
@@ -333,7 +353,7 @@ func (w *Workload) podLabels() map[string]string {
 	return maps.Clone(w.Labels)
 }
 
-// WorkloadPublisher publishes a Workload: after Workload.Validate, call Render, ResolveReferences, ServiceFamilyConflict, Publish and Readiness in that order.
+// WorkloadPublisher publishes a Workload: after Workload.Validate, call Render, ResolveReferences, ServiceFamilyConflict, Publish and Readiness in that order, then ServedRevisions to see what the pods have loaded.
 type WorkloadPublisher struct {
 	client.Client
 	// APIReader reads the referenced Secrets, ConfigMaps and ServiceAccounts straight from the API server, as ProxyReconciler.APIReader does
@@ -346,6 +366,10 @@ type WorkloadPublisher struct {
 	// renderFrom is what Render reads the spec's references through; nil reads through the client. The Proxy controller
 	// sets its snapshot of the Policies it looked up, so the config and the status it reports come of the same reads.
 	renderFrom client.Reader
+	// dialPod connects to a pod's readiness listener; nil dials it directly
+	dialPod func(ctx context.Context, network, address string) (net.Conn, error)
+	// now reads the clock prompts are timed by; nil reads the system's
+	now func() time.Time
 }
 
 // RenderedWorkload is what Render produced, in the form Publish takes.
@@ -363,7 +387,7 @@ func (r *RenderedWorkload) OversizedConfigMap() (failure PublicationFailure, ok 
 	return PublicationFailure{}, false
 }
 
-// Revision is the revision of the rendered config.
+// Revision is the revision of the rendered config, which ServedRevisions reports for a pod that has loaded it.
 func (r *RenderedWorkload) Revision() string {
 	return r.config.Revision
 }
@@ -473,7 +497,8 @@ func (r *WorkloadPublisher) ServiceFamilyConflict(ctx context.Context, workload 
 }
 
 // Publish writes the config ConfigMap, the policy documents ConfigMap when there are documents, and the Deployment; removes the
-// ConfigMaps of a superseded mount layout once the Deployment has rolled out; writes the Service. It stops at the first failure.
+// ConfigMaps of a superseded mount layout once the Deployment has rolled out; writes the Service; then with PromptConfigDelivery
+// annotates the pods. It stops at the first failure.
 func (r *WorkloadPublisher) Publish(ctx context.Context, workload *Workload, rendered *RenderedWorkload) (PublishResult, error) {
 	config := rendered.config
 	// computed first, so a failed read of a certificate leaves nothing published
@@ -534,6 +559,11 @@ func (r *WorkloadPublisher) Publish(ctx context.Context, workload *Workload, ren
 
 	if err := r.reconcileService(ctx, workload); err != nil {
 		return PublishResult{}, &publishError{stage: stageService, err: fmt.Errorf("reconcile service: %w", err)}
+	}
+	if workload.PromptConfigDelivery {
+		if err := r.annotatePods(ctx, workload, config.Revision); err != nil {
+			return PublishResult{}, fmt.Errorf("annotate pods: %w", err)
+		}
 	}
 	return PublishResult{PrunePending: pending}, nil
 }
@@ -622,4 +652,193 @@ func (r *WorkloadPublisher) startupRevision(ctx context.Context, workload *Workl
 	}
 	return computeRevision(rendered.config.Startup, contents, workload.Spec.Image, workload.Spec.SecretEnv,
 		workload.Spec.ServiceAccountName, rendered.config.TokenProjections)
+}
+
+const (
+	// configRevisionAnnotation records on a pod the config revision its kubelet was last prompted to sync.
+	configRevisionAnnotation = "praxis.io/config-revision"
+	// configPromptedAnnotation and configPromptsAnnotation record, for a workload that serves its config revision, when a pod
+	// was last prompted for it and how often.
+	configPromptedAnnotation = "praxis.io/config-prompted-at"
+	configPromptsAnnotation  = "praxis.io/config-prompts"
+)
+
+const (
+	// repromptAfter is how long a prompted pod may serve another config revision before it is prompted again: in the timed runs
+	// every pod served a prompted config within 0.73 s of its write, 0.5 s of that Praxis's own debounce.
+	repromptAfter = 2 * time.Second
+	// maxConfigPrompts bounds the prompts for one revision: one, then three more for a kubelet that remounted stale content; a
+	// pod still behind after those is not waiting on its volume.
+	maxConfigPrompts = 4
+	// promptWindow is how long after its last prompt a pod is checked: by then its kubelet's periodic sync, every 60 to 90 s,
+	// has remounted the config anyway.
+	promptWindow = 90 * time.Second
+)
+
+// annotatePods records the config revision on each of the Deployment's pods that lacks it: a pod update makes the kubelet sync
+// the pod's volumes at once, instead of at its next periodic sync. With ServeConfigRevision it also records when and how often
+// it prompted the pod, and prompts again a pod still serving another revision repromptAfter its last prompt: a kubelet that
+// remounted before its ConfigMap watch had the new content would otherwise leave the pod waiting for the periodic sync. A
+// failed patch does not stop the others.
+func (r *WorkloadPublisher) annotatePods(ctx context.Context, workload *Workload, revision string) error {
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(workload.Namespace), client.MatchingLabels(workload.Labels)); err != nil {
+		return fmt.Errorf("list pods: %w", err)
+	}
+	now := r.clock()
+	var errs []error
+	var due []*corev1.Pod
+	var prompts []int
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !workload.runsPod(pod) {
+			continue
+		}
+		if pod.Annotations[configRevisionAnnotation] != revision {
+			errs = append(errs, r.prompt(ctx, workload, pod, revision, 1, now))
+			continue
+		}
+		if made, ok := repromptDue(pod, now); workload.ServeConfigRevision && ok {
+			due, prompts = append(due, pod), append(prompts, made)
+		}
+	}
+	for i, served := range r.readRevisions(ctx, workload, due) {
+		// a pod that answers no revision is starting or stopping, which a prompt does not help
+		if served != "" && served != revision {
+			errs = append(errs, r.prompt(ctx, workload, due[i], revision, prompts[i]+1, now))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// repromptDue returns how often a pod was prompted for the revision it carries, and whether it may be prompted again should it
+// serve another: no sooner than repromptAfter its last prompt, no later than promptWindow, and fewer than maxConfigPrompts times.
+func repromptDue(pod *corev1.Pod, now time.Time) (int, bool) {
+	prompted, err := time.Parse(time.RFC3339Nano, pod.Annotations[configPromptedAnnotation])
+	if err != nil {
+		return 0, false
+	}
+	prompts, err := strconv.Atoi(pod.Annotations[configPromptsAnnotation])
+	if err != nil {
+		return 0, false
+	}
+	since := now.Sub(prompted)
+	return prompts, prompts < maxConfigPrompts && since >= repromptAfter && since < promptWindow
+}
+
+// prompt records the revision on a pod, and for a workload that serves its config revision when and how often the pod was
+// prompted for it; a pod deleted since the list has nothing left to sync.
+func (r *WorkloadPublisher) prompt(ctx context.Context, workload *Workload, pod *corev1.Pod, revision string, prompts int, now time.Time) error {
+	patch := client.MergeFrom(pod.DeepCopy())
+	metav1.SetMetaDataAnnotation(&pod.ObjectMeta, configRevisionAnnotation, revision)
+	if workload.ServeConfigRevision {
+		metav1.SetMetaDataAnnotation(&pod.ObjectMeta, configPromptedAnnotation, now.UTC().Format(time.RFC3339Nano))
+		metav1.SetMetaDataAnnotation(&pod.ObjectMeta, configPromptsAnnotation, strconv.Itoa(prompts))
+	}
+	if err := r.Patch(ctx, pod, patch); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("patch pod %s: %w", pod.Name, err)
+	}
+	return nil
+}
+
+// clock reads the time prompts are recorded at.
+func (r *WorkloadPublisher) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// runsPod reports whether a pod is a live one of the workload's Deployment, whose ReplicaSets are named after it and the pod template hash.
+func (w *Workload) runsPod(pod *corev1.Pod) bool {
+	owner := metav1.GetControllerOf(pod)
+	hash := pod.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+	return owner != nil && owner.APIVersion == appsv1.SchemeGroupVersion.String() && owner.Kind == "ReplicaSet" &&
+		hash != "" && owner.Name == w.Name+"-"+hash &&
+		pod.DeletionTimestamp == nil && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed
+}
+
+const (
+	// revisionTimeout bounds each read of a pod's served revision, as long as the readiness probe waits for its connection.
+	revisionTimeout = 2 * time.Second
+	// maxRevisionBytes bounds what is read of an answer, many times a revision's length.
+	maxRevisionBytes = 64
+)
+
+// ServedRevisions reports, by pod name, the config revision each live pod of the workload's Deployment serves on its readiness
+// listener, or "" for a pod that answers none in time; it lists the pods through the publisher's client, reads them in
+// parallel, and needs ServeConfigRevision.
+func (r *WorkloadPublisher) ServedRevisions(ctx context.Context, workload *Workload) (map[string]string, error) {
+	if !workload.ServeConfigRevision {
+		return nil, errors.New("the workload does not serve its config revision")
+	}
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(workload.Namespace), client.MatchingLabels(workload.Labels)); err != nil {
+		return nil, fmt.Errorf("list pods: %w", err)
+	}
+	var live []*corev1.Pod
+	for i := range pods.Items {
+		if workload.runsPod(&pods.Items[i]) {
+			live = append(live, &pods.Items[i])
+		}
+	}
+	revisions := r.readRevisions(ctx, workload, live)
+	served := make(map[string]string, len(live))
+	for index, pod := range live {
+		served[pod.Name] = revisions[index]
+	}
+	return served, nil
+}
+
+// readRevisions reads, in parallel, what each pod's readiness listener answers on revisionPath, "" where it answers none in time.
+func (r *WorkloadPublisher) readRevisions(ctx context.Context, workload *Workload, pods []*corev1.Pod) []string {
+	revisions := make([]string, len(pods))
+	if len(pods) == 0 {
+		return revisions
+	}
+	port := strconv.Itoa(int(readinessPort(workload.Spec)))
+	httpClient := &http.Client{
+		// straight to the pod, never through a proxy from the environment, and never on to where a redirect points
+		Transport:     &http.Transport{DialContext: r.dialPod, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	var wg sync.WaitGroup
+	for index, pod := range pods {
+		if pod.Status.PodIP == "" {
+			continue
+		}
+		wg.Go(func() {
+			revision, err := servedRevision(ctx, httpClient, net.JoinHostPort(pod.Status.PodIP, port))
+			if err != nil {
+				log.FromContext(ctx).V(1).Info("read served config revision", "pod", pod.Name, "namespace", pod.Namespace, "error", err)
+				return
+			}
+			revisions[index] = revision
+		})
+	}
+	wg.Wait()
+	return revisions
+}
+
+// servedRevision reads what the readiness listener at address answers on revisionPath.
+func servedRevision(ctx context.Context, httpClient *http.Client, address string) (revision string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, revisionTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+revisionPath, http.NoBody)
+	if err != nil {
+		return "", err
+	}
+	response, err := httpClient.Do(request)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, response.Body.Close()) }()
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("answered %s", response.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxRevisionBytes))
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
 }

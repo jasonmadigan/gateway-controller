@@ -93,12 +93,15 @@ func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) (*pra
 
 // setExtras puts on the workload what a gateway's has beyond a proxy's: per
 // listener the Service port and the certificates compile chose, the
-// gateway-name label when the name fits a label value, pods that go on
+// gateway-name label when the name fits a label value, prompt config delivery,
+// the config revision each pod serves, which status waits for, pods that go on
 // accepting while they stop, so a rollout refuses no connection, pods that
 // roll only for what praxis cannot reload, and a kubectl rollout restart kept.
 // it returns what the workload cannot carry: a certificate from another
 // namespace, which has no way into the pod yet.
 func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map[string]compile.ListenerExtras) []string {
+	workload.PromptConfigDelivery = true
+	workload.ServeConfigRevision = true
 	workload.DrainOnStop = true
 	workload.RollOnlyForStartupSettings = true
 	workload.KeepRolloutRestart = true

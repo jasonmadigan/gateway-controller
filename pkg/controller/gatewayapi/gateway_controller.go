@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -55,8 +56,17 @@ type GatewayReconciler struct {
 	// the manager's cache, which holds the gateway api kinds, raw, and what
 	// the layer published
 	cache client.Reader
-	// reads straight from the apiserver the secrets the publisher resolves
+	// reads straight from the apiserver the pods prompt config delivery
+	// annotates and the secrets the publisher resolves
 	live client.Reader
+	// reads which ready pods do not serve a config revision yet; nil reads
+	// the pods
+	lagging LaggingPods
+	// what each gateway's pods were last seen to serve, and the config they
+	// are being waited for
+	waits revisionWaits
+	// the time, which tests set; nil is the clock's
+	now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;httproutes;referencegrants,verbs=get;list;watch
@@ -67,6 +77,7 @@ type GatewayReconciler struct {
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;update;delete
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list;patch
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	return requeueConflicts(r.reconcile(ctx, req))
@@ -141,6 +152,20 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// status follows what the pods serve, not what was published
+	var gate servedGate
+	if outcome.err != nil {
+		gate = r.waits.standing(req.NamespacedName, r.clock())
+	} else {
+		gate = r.waits.observe(req.NamespacedName, outcome.revision, outcome.ready, outcome.lagging, r.clock())
+	}
+	switch {
+	case gate.pending == "":
+	case outcome.reason == "":
+		outcome.reason, outcome.message = gatewayv1.GatewayReasonPending, gate.pending
+	case outcome.reason == gatewayv1.GatewayReasonPending:
+		outcome.message += ". " + gate.pending
+	}
 	addresses, err := r.addresses(ctx, gateway)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -158,16 +183,22 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	original := gateway.DeepCopy()
 	setGatewayStatus(gateway, attached, outcome.condition(), addresses, outcome.unserved)
-	routesErr := r.writeRouteStatuses(ctx, req.NamespacedName, found.routes, attached.Routes)
+	var routesErr error
+	if !gate.holdRoutes {
+		routesErr = r.writeRouteStatuses(ctx, req.NamespacedName, found.routes, attached.Routes)
+	}
 	if err := errors.Join(r.patchGatewayStatus(ctx, original, gateway), routesErr, outcome.err); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	// secrets are not watched, so a certificate that does not resolve is
-	// looked for again
+	// looked for again; nor is what a pod serves
 	retry := outcome.retry
 	if certificatePending(attached.Listeners) {
 		retry = sooner(retry, certificatePoll)
+	}
+	if gate.retry > 0 {
+		retry = sooner(retry, gate.retry)
 	}
 	return ctrl.Result{RequeueAfter: retry}, nil
 }
@@ -204,16 +235,24 @@ func (r *GatewayReconciler) going(ctx context.Context, gateway *gatewayv1.Gatewa
 // of another class: its parent statuses on routes and the objects it
 // published. for any other gateway there is nothing to find.
 func (r *GatewayReconciler) release(ctx context.Context, gateway types.NamespacedName) error {
+	r.waits.forget(gateway)
 	return errors.Join(
 		r.writeRouteStatuses(ctx, gateway, nil, nil),
 		r.unpublish(ctx, gateway, nil),
 	)
 }
 
-// publisher runs the workload publisher on the reconciler's client, with
-// secrets read straight from the apiserver.
+func (r *GatewayReconciler) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// publisher runs the workload publisher on the reconciler's client, with pods
+// and secrets read straight from the apiserver.
 func (r *GatewayReconciler) publisher() *praxis.WorkloadPublisher {
-	return &praxis.WorkloadPublisher{Client: r.Client, APIReader: r.live, Scheme: r.Scheme}
+	return &praxis.WorkloadPublisher{Client: livePods{Client: r.Client, pods: r.live}, APIReader: r.live, Scheme: r.Scheme}
 }
 
 // certificatePending reports a listener whose certificate does not resolve.

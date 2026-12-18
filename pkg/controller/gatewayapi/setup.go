@@ -17,6 +17,9 @@ const ControllerName = "praxis.io/gateway-controller"
 type Options struct {
 	// praxis image the gateways run
 	ProxyImage string
+	// replaces the read of the config revision each pod serves, where there
+	// are no pods to read, as in envtest; nil reads the pods
+	LaggingPods LaggingPods
 }
 
 func AddToScheme(scheme *runtime.Scheme) error {
@@ -41,6 +44,7 @@ func AddToManager(mgr ctrl.Manager, opts Options) error {
 		Client:     mgr.GetClient(),
 		Scheme:     mgr.GetScheme(),
 		ProxyImage: opts.ProxyImage,
+		lagging:    opts.LaggingPods,
 		translator: translator{
 			Attach:       attach.Attach,
 			MarkUnserved: (*attach.Output).MarkUnserved,

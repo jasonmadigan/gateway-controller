@@ -247,11 +247,12 @@ func readinessWildcard(primary corev1.IPFamily) string {
 // only the health-only static_response chain and mirrors the first listener's
 // (already-mounted) TLS material, so a TLS-enabled proxy keeps no plaintext
 // port — a TCP probe still succeeds against a TLS listener, which accepts the
-// connection before any handshake.
+// connection before any handshake. A workload that serves its config revision
+// there keeps it in plaintext, for the controller to read.
 func renderReadinessListener(proxy *Workload, primary corev1.IPFamily) nativeListener {
 	spec := proxy.Spec
 	var listenerTLS *nativeTLS
-	if len(spec.Listeners) > 0 {
+	if len(spec.Listeners) > 0 && !proxy.ServeConfigRevision {
 		listenerTLS = renderListenerTLS(proxy, &spec.Listeners[0])
 	}
 	return nativeListener{
@@ -395,7 +396,9 @@ type renderedConfig struct {
 	// Config is the rendered Praxis configuration YAML.
 	Config string
 
-	// Revision is the revision of Config.
+	// Revision is the revision of Config, which the readiness listener
+	// serves when the workload asks; it is computed with the served
+	// revision empty, so serving it leaves it as it is.
 	Revision string
 
 	// PolicyDocuments holds the document of every Policy the rendered
@@ -562,7 +565,8 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, proxy *Workloa
 	// pod IP does not have — so the readiness probe needs the dedicated
 	// wildcard listener to target. It executes only the health-only
 	// static_response chain, so it accepts connections purely for the
-	// probe and cannot route application traffic.
+	// probe and cannot route application traffic. A workload that
+	// serves its config revision there has it in every config.
 	renderReadiness := proxy.rendersReadinessListener(primary)
 	if renderReadiness {
 		cfg.Listeners = append(cfg.Listeners, renderReadinessListener(proxy, primary))
@@ -596,8 +600,13 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, proxy *Workloa
 
 	// The readiness listener's chain is rendered next to the spec chains
 	// so its named reference resolves.
+	var served map[string]any
 	if renderReadiness {
 		chain := readinessFilterChain(spec)
+		if proxy.ServeConfigRevision {
+			served = revisionResponse(chain.Filters[0])
+			chain.Filters = slices.Insert(chain.Filters, 0, served)
+		}
 		cfg.FilterChains = append(cfg.FilterChains, chain)
 	}
 	rendered.Startup = startupSettings(&cfg)
@@ -608,6 +617,12 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, proxy *Workloa
 	}
 	if rendered.Revision, err = computeRevision(string(out)); err != nil {
 		return nil, err
+	}
+	if served != nil {
+		served["body"] = rendered.Revision
+		if out, err = marshalConfig(cfg); err != nil {
+			return nil, err
+		}
 	}
 	rendered.Config = string(out)
 	return rendered, nil

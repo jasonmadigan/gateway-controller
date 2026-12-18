@@ -3,9 +3,11 @@ package gatewayapi
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -72,8 +74,9 @@ func workloadLabels(name string) map[string]string {
 	}
 }
 
-// gatewayWorkload describes what the publisher writes for a gateway.
-func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) *praxis.Workload {
+// gatewayWorkload describes what the publisher writes for a gateway, and
+// lists what compile asked for that the workload cannot carry.
+func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) (*praxis.Workload, []string) {
 	name := gatewayWorkloadName(gateway)
 	spec := compiled.Spec.DeepCopy()
 	spec.Service = &praxisv1alpha1.ProxyService{Type: new(praxisv1alpha1.ServiceTypeLoadBalancer)}
@@ -85,8 +88,7 @@ func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) *prax
 		Labels:    workloadLabels(name),
 		Spec:      spec,
 	}
-	setExtras(workload, gateway, compiled.Listeners)
-	return workload
+	return workload, setExtras(workload, gateway, compiled.Listeners)
 }
 
 // setExtras puts on the workload what a gateway's has beyond a proxy's: per
@@ -94,7 +96,9 @@ func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) *prax
 // gateway-name label when the name fits a label value, pods that go on
 // accepting while they stop, so a rollout refuses no connection, pods that
 // roll only for what praxis cannot reload, and a kubectl rollout restart kept.
-func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map[string]compile.ListenerExtras) {
+// it returns what the workload cannot carry: a certificate from another
+// namespace, which has no way into the pod yet.
+func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map[string]compile.ListenerExtras) []string {
 	workload.DrainOnStop = true
 	workload.RollOnlyForStartupSettings = true
 	workload.KeepRolloutRestart = true
@@ -102,6 +106,7 @@ func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map
 		workload.ExtraLabels = map[string]string{gatewayv1.GatewayNameLabelKey: gateway.Name}
 	}
 
+	elsewhere := sets.New[string]()
 	for i := range workload.Spec.Listeners {
 		listener := &workload.Spec.Listeners[i]
 		extra, ok := extras[listener.Name]
@@ -118,6 +123,10 @@ func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map
 
 		certificates := make([]praxis.ListenerCertificate, 0, len(extra.Certificates))
 		for _, certificate := range extra.Certificates {
+			if certificate.Secret.Namespace != workload.Namespace {
+				elsewhere.Insert(certificate.Secret.Namespace + "/" + certificate.Secret.Name)
+				continue
+			}
 			certificates = append(certificates, praxis.ListenerCertificate{
 				SecretName:  certificate.Secret.Name,
 				ServerNames: slices.Clone(certificate.ServerNames),
@@ -131,6 +140,20 @@ func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map
 			workload.Certificates[listener.Name] = certificates
 		}
 	}
+
+	unsupported := make([]string, 0, elsewhere.Len())
+	for _, secret := range sets.List(elsewhere) {
+		unsupported = append(unsupported, certificateElsewhere(secret))
+	}
+	return unsupported
+}
+
+// certificateElsewhere says why the workload cannot carry a certificate
+// Secret from another namespace, named namespace/name, which is why such a
+// certificate is served from a copy.
+func certificateElsewhere(secret string) string {
+	return fmt.Sprintf("certificate Secret %s is not in the Gateway's namespace, "+
+		"and a pod mounts only its own namespace's Secrets", secret)
 }
 
 // certificatesReadAtStartup reports a listener with several certificates,

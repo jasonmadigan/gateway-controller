@@ -230,3 +230,32 @@ func TestReconcileCountsOnlyTheWritesItReportsAsFailed(t *testing.T) {
 		t.Errorf("counted %v failures for a write that lost a race, want none", got)
 	}
 }
+
+// a certificate copy that cannot be written is reported as a failed write of
+// the workload is, and retried
+func TestReconcileReportsACopyThatCannotBeWritten(t *testing.T) {
+	t.Parallel()
+
+	source := "shared"
+	gateway, tr := copied(&source)
+	refuses := true
+	refusal := apierrors.NewForbidden(corev1.Resource("secrets"), copyKey(source).Name,
+		errors.New("a policy of the cluster's says no"))
+	c := workloadClient(t, refusing(&refuses, &corev1.Secret{}, refusal), gateway, sourceSecret(source, "first"))
+
+	if _, err := reconcileGateway(t, c, tr); !errors.Is(err, refusal) {
+		t.Fatalf("Reconcile() error = %v, want the refused write returned for a retry", err)
+	}
+	got := storedGateway(t, c)
+	programmed := requireCondition(t, got.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed),
+		metav1.ConditionFalse, string(reasonCertificatePublicationFailed), got.Generation)
+	if programmed.Message != certificatePublicationFailed {
+		t.Errorf("message = %q, want %q", programmed.Message, certificatePublicationFailed)
+	}
+
+	refuses = false
+	mustReconcileGateway(t, c, tr)
+	got = storedGateway(t, c)
+	requireCondition(t, got.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed), metav1.ConditionFalse,
+		string(gatewayv1.GatewayReasonPending), got.Generation)
+}

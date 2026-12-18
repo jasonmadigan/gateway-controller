@@ -122,6 +122,9 @@ func TestRouteIndexes(t *testing.T) {
 	if got, want := routeBackendKeys(asRaw(t, route)), []string{"routes/web", "backends/api", "routes/admin"}; !slices.Equal(got, want) {
 		t.Errorf("backends = %v, want %v", got, want)
 	}
+	if got, want := routeGrantNamespaces(route), []string{"backends"}; !slices.Equal(got, want) {
+		t.Errorf("namespaces referred into = %v, want %v", got, want)
+	}
 
 	empty := &gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: "empty", Namespace: "routes"}}
 	for name, extract := range map[string]client.IndexerFunc{
@@ -163,6 +166,9 @@ func TestCertificateSecret(t *testing.T) {
 	}
 	if got := gatewaySecrets(gateway); !slices.Equal(got, want) {
 		t.Errorf("secrets = %v, want %v", got, want)
+	}
+	if got, want := gatewayGrantNamespaces(gateway), []string{"certs"}; !slices.Equal(got, want) {
+		t.Errorf("namespaces referred into = %v, want %v", got, want)
 	}
 }
 

@@ -395,6 +395,9 @@ type renderedConfig struct {
 	// Config is the rendered Praxis configuration YAML.
 	Config string
 
+	// Revision is the revision of Config.
+	Revision string
+
 	// PolicyDocuments holds the document of every Policy the rendered
 	// configuration references, keyed by the file path the rendered policy
 	// filter reads it from. The controller publishes these next to the proxy
@@ -601,6 +604,9 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, proxy *Workloa
 
 	out, err := marshalConfig(cfg)
 	if err != nil {
+		return nil, err
+	}
+	if rendered.Revision, err = computeRevision(string(out)); err != nil {
 		return nil, err
 	}
 	rendered.Config = string(out)

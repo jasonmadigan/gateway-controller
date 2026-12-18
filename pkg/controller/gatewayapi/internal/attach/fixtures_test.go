@@ -44,6 +44,7 @@ type cluster struct {
 	gateways       []*gatewayv1.Gateway
 	routes         []*gatewayv1.HTTPRoute
 	namespaces     []*corev1.Namespace
+	grants         []*gatewayv1.ReferenceGrant
 	services       []*corev1.Service
 	endpointSlices []*discoveryv1.EndpointSlice
 	secrets        []*corev1.Secret
@@ -67,6 +68,8 @@ func (c *cluster) add(objects ...any) *cluster {
 			c.routes = replace(c.routes, typed)
 		case *corev1.Namespace:
 			c.namespaces = replace(c.namespaces, typed)
+		case *gatewayv1.ReferenceGrant:
+			c.grants = replace(c.grants, typed)
 		case *corev1.Service:
 			c.services = replace(c.services, typed)
 		case *discoveryv1.EndpointSlice:
@@ -101,11 +104,12 @@ func replace[Object metav1.Object](objects []Object, object Object) []Object {
 // that name it, and everything else there is.
 func (c *cluster) input(name string) *Input {
 	in := &Input{
-		ControllerName: testController,
-		Namespaces:     c.namespaces,
-		Services:       c.services,
-		EndpointSlices: c.endpointSlices,
-		Secrets:        c.secrets,
+		ControllerName:  testController,
+		Namespaces:      c.namespaces,
+		ReferenceGrants: c.grants,
+		Services:        c.services,
+		EndpointSlices:  c.endpointSlices,
+		Secrets:         c.secrets,
 	}
 	for _, gateway := range c.gateways {
 		if gateway.Name == name {
@@ -403,6 +407,32 @@ func backend(name string, port int32, parts ...any) gatewayv1.HTTPBackendRef {
 		}
 	}
 	return built
+}
+
+// grant lets one kind in one namespace refer to objects in another.
+func grant(namespace, name string, from gatewayv1.ReferenceGrantFrom, to gatewayv1.ReferenceGrantTo) *gatewayv1.ReferenceGrant {
+	return &gatewayv1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Spec: gatewayv1.ReferenceGrantSpec{
+			From: []gatewayv1.ReferenceGrantFrom{from},
+			To:   []gatewayv1.ReferenceGrantTo{to},
+		},
+	}
+}
+
+func grantFrom(group, kind, namespace string) gatewayv1.ReferenceGrantFrom {
+	return gatewayv1.ReferenceGrantFrom{
+		Group: gatewayv1.Group(group), Kind: gatewayv1.Kind(kind), Namespace: gatewayv1.Namespace(namespace),
+	}
+}
+
+// grantTo names one object, or every object of the kind when name is empty.
+func grantTo(group, kind, name string) gatewayv1.ReferenceGrantTo {
+	to := gatewayv1.ReferenceGrantTo{Group: gatewayv1.Group(group), Kind: gatewayv1.Kind(kind)}
+	if name != "" {
+		to.Name = new(gatewayv1.ObjectName(name))
+	}
+	return to
 }
 
 func service(namespace, name string, ports ...corev1.ServicePort) *corev1.Service {

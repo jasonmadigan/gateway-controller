@@ -17,9 +17,10 @@ import (
 // read from the manager's cache, never through its client, whose unstructured
 // reads go to the apiserver.
 var (
-	gatewayClassKind = schema.GroupVersion(gatewayv1.GroupVersion).WithKind("GatewayClass")
-	gatewayKind      = schema.GroupVersion(gatewayv1.GroupVersion).WithKind(kindGateway)
-	httpRouteKind    = schema.GroupVersion(gatewayv1.GroupVersion).WithKind(kindHTTPRoute)
+	gatewayClassKind   = schema.GroupVersion(gatewayv1.GroupVersion).WithKind("GatewayClass")
+	gatewayKind        = schema.GroupVersion(gatewayv1.GroupVersion).WithKind(kindGateway)
+	httpRouteKind      = schema.GroupVersion(gatewayv1.GroupVersion).WithKind(kindHTTPRoute)
+	referenceGrantKind = schema.GroupVersion(gatewayv1.GroupVersion).WithKind("ReferenceGrant")
 )
 
 // raw returns an empty object of the kind, to read one into.

@@ -363,6 +363,11 @@ func (r *RenderedWorkload) OversizedConfigMap() (failure PublicationFailure, ok 
 	return PublicationFailure{}, false
 }
 
+// Revision is the revision of the rendered config.
+func (r *RenderedWorkload) Revision() string {
+	return r.config.Revision
+}
+
 // WorkloadReadiness is what the published Deployment reports.
 type WorkloadReadiness struct {
 	DeploymentFound bool

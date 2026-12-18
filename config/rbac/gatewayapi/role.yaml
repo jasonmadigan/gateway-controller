@@ -29,7 +29,10 @@ rules:
   resources:
   - secrets
   verbs:
+  - create
+  - delete
   - get
+  - update
 - apiGroups:
   - apps
   resources:
@@ -61,6 +64,7 @@ rules:
   - gatewayclasses
   - gateways
   - httproutes
+  - referencegrants
   verbs:
   - get
   - list

@@ -463,11 +463,13 @@ func mountedConfig(t *testing.T, c client.Client, workload string) *corev1.Confi
 
 // a gateway moved to another class of this controller is published under that
 // class's name, and what it published under the old one goes, each object as
-// it was read. what it does not control stays.
+// it was read. the record of its certificate copies stays, as the copies
+// follow the gateway's name alone, and so does what it does not control.
 func TestReconcileTakesBackTheOldWorkloadWhenAGatewayMovesToAnotherOfItsClasses(t *testing.T) {
 	t.Parallel()
 
-	gateway, tr := testGateway(), &translation{}
+	source := "shared"
+	gateway, tr := copied(&source)
 	// the old workload's name starts with the new one's
 	gateway.Spec.GatewayClassName = "praxis-internal"
 	internal := testClass(ControllerName)
@@ -483,7 +485,7 @@ func TestReconcileTakesBackTheOldWorkloadWhenAGatewayMovesToAnotherOfItsClasses(
 		}},
 	}}
 	var writes sent
-	c := workloadClient(t, writes.funcs(), internal, gateway, earlier)
+	c := workloadClient(t, writes.funcs(), internal, gateway, sourceSecret(source, "shared"), earlier)
 	mustReconcileGateway(t, c, tr)
 	old := types.NamespacedName{Namespace: testNamespace, Name: testWorkload + "-internal"}
 	left := []client.Object{
@@ -513,6 +515,10 @@ func TestReconcileTakesBackTheOldWorkloadWhenAGatewayMovesToAnotherOfItsClasses(
 			*precondition.ResourceVersion != version {
 			t.Errorf("delete of %s carried %+v, want its uid and resourceVersion %s", key, precondition, version)
 		}
+	}
+	stored(t, c, &corev1.Secret{}, copyKey(source))
+	if got := recordedCopies(t, c); !slices.Equal(got, []string{copyKey(source).Name}) {
+		t.Errorf("recorded %v after the move, want the copy the new workload serves", got)
 	}
 	if got := stored(t, c, &appsv1.Deployment{}, client.ObjectKeyFromObject(earlier)); got.ResourceVersion != earlier.ResourceVersion {
 		t.Error("wrote to what an earlier gateway of the same name left")
@@ -830,6 +836,30 @@ func TestReconcileProgramsOnlyTheListenersCompileServed(t *testing.T) {
 		metav1.ConditionFalse, string(gatewayv1.ListenerReasonInvalid), 1)
 	if !strings.Contains(https.Message, "Nothing on port 8443 compiles") {
 		t.Errorf("https message = %q, want why port 8443 is not served", https.Message)
+	}
+}
+
+// compile is never given a listener whose certificate is in another
+// namespace, so a workload carrying one is refused whole should it get one
+func TestReconcileRefusesWhatTheWorkloadCannotCarryYet(t *testing.T) {
+	t.Parallel()
+
+	var writes sent
+	c := workloadClient(t, writes.funcs(), testGateway())
+	compiled := compiledListener(testImage)
+	compiled.Listeners["port-8080"] = compile.ListenerExtras{ServicePort: 8080, Certificates: []compile.Certificate{
+		{Secret: ir.SecretRef{Namespace: "certs", Name: "shared"}},
+	}}
+
+	mustReconcileGateway(t, c, &translation{compiled: compiled})
+
+	programmed := requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonInvalid,
+		gatewayv1.ListenerReasonInvalid)
+	if !strings.Contains(programmed.Message, "certificate Secret certs/shared is not in the Gateway's namespace") {
+		t.Errorf("message = %q, want the certificate it cannot serve", programmed.Message)
+	}
+	if writes.creates != 0 {
+		t.Errorf("created %d objects for a workload it could not carry", writes.creates)
 	}
 }
 

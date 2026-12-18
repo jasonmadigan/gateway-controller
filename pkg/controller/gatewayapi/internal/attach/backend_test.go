@@ -46,6 +46,31 @@ func serviceTypes(written bool) *cluster {
 	)
 }
 
+// wrongGrants are the ReferenceGrants of the invalid-reference-grant tests,
+// none of which lets an HTTPRoute in the infra namespace refer to
+// web-backend.
+func wrongGrants() []any {
+	return []any{
+		grant(infraNS, "reference-grant-wrong-namespace",
+			grantFrom(gatewayv1.GroupName, "HTTPRoute", infraNS), grantTo("", "Service", "web-backend")),
+		grant(webNS, "reference-grant-wrong-from-group",
+			grantFrom("not-the-group-youre-looking-for", "HTTPRoute", infraNS), grantTo("", "Service", "web-backend")),
+		grant(webNS, "reference-grant-wrong-from-kind",
+			grantFrom(gatewayv1.GroupName, "Gateway", infraNS), grantTo("", "Service", "web-backend")),
+		grant(webNS, "reference-grant-wrong-from-namespace",
+			grantFrom(gatewayv1.GroupName, "HTTPRoute", "not-the-namespace-youre-looking-for"),
+			grantTo("", "Service", "web-backend")),
+		grant(webNS, "reference-grant-wrong-to-group",
+			grantFrom(gatewayv1.GroupName, "HTTPRoute", infraNS),
+			grantTo("not-the-group-youre-looking-for", "Service", "web-backend")),
+		grant(webNS, "reference-grant-wrong-to-kind",
+			grantFrom(gatewayv1.GroupName, "HTTPRoute", infraNS), grantTo("", "Secret", "web-backend")),
+		grant(webNS, "reference-grant-wrong-to-name",
+			grantFrom(gatewayv1.GroupName, "HTTPRoute", infraNS),
+			grantTo("", "Secret", "not-the-service-youre-looking-for")),
+	}
+}
+
 // oneRule is the intermediate form of the same-namespace Gateway serving
 // one rule of one route.
 func oneRule(c *cluster, name string, backend ir.Backend) *ir.Gateway {
@@ -54,6 +79,11 @@ func oneRule(c *cluster, name string, backend ir.Backend) *ir.Gateway {
 }
 
 func TestBackendConformance(t *testing.T) {
+	referenceGrant := grant(webNS, "reference-grant",
+		grantFrom(gatewayv1.GroupName, "HTTPRoute", infraNS), grantTo("", "Service", "web-backend"))
+	referenceGrantRoute := route(infraNS, "reference-grant", parent("same-namespace"),
+		rule(backend("web-backend", 8080, gatewayv1.Namespace(webNS))))
+
 	run(t, []scenario{
 		{
 			name: "HTTPRouteInvalidBackendRefUnknownKind",
@@ -99,6 +129,19 @@ func TestBackendConformance(t *testing.T) {
 			},
 		},
 		{
+			name:      "HTTPRouteInvalidReferenceGrant",
+			cluster:   conformanceBase().add(suiteSecrets(), wrongGrants(), referenceGrantRoute.DeepCopy()),
+			gateway:   "same-namespace",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("http", 1)},
+			routes: []routeWant{{namespace: infraNS, name: "reference-grant", parents: [][]want{{
+				routeAccepted, unresolvedRoute(gatewayv1.RouteReasonRefNotPermitted),
+			}}}},
+			served: func(c *cluster) *ir.Gateway {
+				return oneRule(c, "reference-grant", answering(http.StatusInternalServerError))
+			},
+		},
+		{
 			name: "HTTPRouteNoBackendRefs",
 			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "omitted-backendrefs", parent("same-namespace"),
 				rule(match(exact("/omitted-no-forward"))),
@@ -117,6 +160,53 @@ func TestBackendConformance(t *testing.T) {
 					servedRule(c.source(infraNS, "omitted-backendrefs", 2), anyHost, everything,
 						forwardTo(group(1, infraV1...))),
 				))}}
+			},
+		},
+		{
+			name: "HTTPRoutePartiallyInvalidViaInvalidReferenceGrant",
+			cluster: conformanceBase().add(suiteSecrets(),
+				grant(appNS, "invalid-reference-grant",
+					grantFrom(gatewayv1.GroupName, "HTTPRoute", infraNS), grantTo("", "Service", "app-backend-v1")),
+				route(infraNS, "invalid-reference-grant", parent("same-namespace"),
+					rule(match(prefix("/v2")), backend("app-backend-v2", 8080, gatewayv1.Namespace(appNS))),
+					rule(backend("app-backend-v1", 8080, gatewayv1.Namespace(appNS))))),
+			gateway:   "same-namespace",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("http", 1)},
+			routes: []routeWant{{namespace: infraNS, name: "invalid-reference-grant", parents: [][]want{{
+				routeAccepted, unresolvedRoute(gatewayv1.RouteReasonRefNotPermitted),
+			}}}},
+			served: func(c *cluster) *ir.Gateway {
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
+					servedRule(c.source(infraNS, "invalid-reference-grant", 0), anyHost,
+						[]ir.Match{matchPrefix("/v2")}, answering(http.StatusInternalServerError)),
+					servedRule(c.source(infraNS, "invalid-reference-grant", 1), anyHost, everything,
+						forwardTo(group(1, appV1...))),
+				))}}
+			},
+		},
+		{
+			name:      "HTTPRouteReferenceGrant/with the grant",
+			cluster:   conformanceBase().add(suiteSecrets(), referenceGrant, referenceGrantRoute.DeepCopy()),
+			gateway:   "same-namespace",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("http", 1)},
+			routes:    []routeWant{accepted(infraNS, "reference-grant")},
+			served: func(c *cluster) *ir.Gateway {
+				return oneRule(c, "reference-grant", forwardTo(group(1, web...)))
+			},
+		},
+		{
+			name:      "HTTPRouteReferenceGrant/once the grant is deleted",
+			cluster:   conformanceBase().add(suiteSecrets(), referenceGrantRoute.DeepCopy()),
+			gateway:   "same-namespace",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("http", 1)},
+			routes: []routeWant{{namespace: infraNS, name: "reference-grant", parents: [][]want{{
+				routeAccepted, unresolvedRoute(gatewayv1.RouteReasonRefNotPermitted),
+			}}}},
+			served: func(c *cluster) *ir.Gateway {
+				return oneRule(c, "reference-grant", answering(http.StatusInternalServerError))
 			},
 		},
 		{

@@ -20,7 +20,8 @@ type Options struct {
 }
 
 func AddToScheme(scheme *runtime.Scheme) error {
-	// v1 carries every kind the layer uses: gatewayclass, gateway and httproute
+	// v1 carries every kind the layer uses: gatewayclass, gateway, httproute
+	// and referencegrant, which the standard channel serves there from v1.5
 	return gatewayv1.Install(scheme)
 }
 

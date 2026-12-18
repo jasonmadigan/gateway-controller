@@ -41,6 +41,7 @@ func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gatew
 	}
 
 	namespaces := []string{gateway.Namespace}
+	granting := gatewayGrantNamespaces(gateway)
 	var services []types.NamespacedName
 	for i := range routes.Items {
 		route, err := decode[gatewayv1.HTTPRoute](&routes.Items[i])
@@ -50,6 +51,7 @@ func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gatew
 		found.routes = append(found.routes, &routes.Items[i])
 		input.Routes = append(input.Routes, route)
 		namespaces = append(namespaces, route.Namespace)
+		granting = append(granting, routeGrantNamespaces(route)...)
 		services = append(services, routeServices(route)...)
 	}
 	slices.SortFunc(input.Routes, func(a, b *gatewayv1.HTTPRoute) int {
@@ -66,6 +68,23 @@ func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gatew
 			input.Namespaces = append(input.Namespaces, &namespace)
 		}
 	}
+
+	for _, namespace := range sorted(granting, strings.Compare) {
+		grants := rawList(referenceGrantKind)
+		if err := r.cache.List(ctx, grants, client.InNamespace(namespace)); err != nil {
+			return nil, fmt.Errorf("list referencegrants in %s: %w", namespace, err)
+		}
+		for i := range grants.Items {
+			grant, err := decode[gatewayv1.ReferenceGrant](&grants.Items[i])
+			if err != nil {
+				return nil, err
+			}
+			input.ReferenceGrants = append(input.ReferenceGrants, grant)
+		}
+	}
+	slices.SortFunc(input.ReferenceGrants, func(a, b *gatewayv1.ReferenceGrant) int {
+		return compareNames(client.ObjectKeyFromObject(a), client.ObjectKeyFromObject(b))
+	})
 
 	for _, name := range sorted(services, compareNames) {
 		var service corev1.Service

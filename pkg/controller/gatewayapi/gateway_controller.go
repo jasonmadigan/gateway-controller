@@ -59,14 +59,14 @@ type GatewayReconciler struct {
 	live client.Reader
 }
 
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;httproutes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;httproutes;referencegrants,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/status;httproutes/status,verbs=patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;update;delete
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	return requeueConflicts(r.reconcile(ctx, req))
@@ -92,8 +92,12 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// nothing below may ever write to a gateway of another class
+	// nothing below may ever write to a gateway of another class. its
+	// certificate copies go before release takes their record
 	if class == nil {
+		if err := r.dropCopies(ctx, gateway, nil); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, r.release(ctx, req.NamespacedName)
 	}
 	// a gateway on its way out is not published again, and what it published
@@ -116,6 +120,9 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if refusal != "" {
 		original := gateway.DeepCopy()
 		setRefusedStatus(gateway, refusal)
+		if err := r.dropCopies(ctx, gateway, nil); err != nil {
+			return ctrl.Result{}, errors.Join(err, r.patchGatewayStatus(ctx, original, gateway))
+		}
 		return ctrl.Result{}, errors.Join(
 			r.release(ctx, req.NamespacedName),
 			r.patchGatewayStatus(ctx, original, gateway),
@@ -130,7 +137,7 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("attach: %w", err)
 	}
-	outcome, err := r.program(ctx, gateway, attached)
+	outcome, err := r.program(ctx, gateway, found.Secrets, attached)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -241,6 +248,7 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(raw(gatewayClassKind), handler.EnqueueRequestsFromMapFunc(r.gatewaysOfClass),
 			builder.WithPredicates(classChanges())).
 		Watches(raw(httpRouteKind), handler.EnqueueRequestsFromMapFunc(r.gatewaysOfRoute)).
+		Watches(raw(referenceGrantKind), handler.EnqueueRequestsFromMapFunc(r.gatewaysOfGrant)).
 		WatchesRawSource(source.Kind(backends, &corev1.Service{},
 			handler.TypedEnqueueRequestsFromMapFunc(r.gatewaysOfService))).
 		WatchesRawSource(source.Kind(backends, &discoveryv1.EndpointSlice{},
@@ -323,6 +331,46 @@ func (r *GatewayReconciler) gatewaysOfRoute(_ context.Context, obj client.Object
 	return requestsFor(append(routeGateways(route), routeStatusGateways(route)...))
 }
 
+// gatewaysOfGrant maps a grant to the gateways whose references it can allow:
+// those in a namespace it grants from that refer into its own, and those of
+// the routes there that do.
+func (r *GatewayReconciler) gatewaysOfGrant(ctx context.Context, obj client.Object) []reconcile.Request {
+	rawGrant, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return nil
+	}
+	grant, err := decode[gatewayv1.ReferenceGrant](rawGrant)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "read referencegrant", "name", obj.GetName(), "namespace", obj.GetNamespace())
+		return nil
+	}
+
+	var affected []types.NamespacedName
+	for _, from := range grant.Spec.From {
+		if from.Group != gatewayv1.GroupName {
+			continue
+		}
+		switch from.Kind {
+		case kindGateway:
+			gateways, err := listLoose[gatewayv1.Gateway](ctx, r.cache, gatewayKind, client.InNamespace(string(from.Namespace)))
+			if err != nil {
+				logf.FromContext(ctx).Error(err, "list gateways a referencegrant grants from", "namespace", from.Namespace)
+				continue
+			}
+			for _, gateway := range gateways {
+				if slices.Contains(gatewayGrantNamespaces(gateway), grant.Namespace) {
+					affected = append(affected, client.ObjectKeyFromObject(gateway))
+				}
+			}
+		case kindHTTPRoute:
+			affected = append(affected, r.routeParents(ctx, func(route *gatewayv1.HTTPRoute) bool {
+				return slices.Contains(routeGrantNamespaces(route), grant.Namespace)
+			}, client.InNamespace(string(from.Namespace)))...)
+		}
+	}
+	return requestsFor(affected)
+}
+
 func (r *GatewayReconciler) gatewaysOfService(ctx context.Context, service *corev1.Service) []reconcile.Request {
 	return r.gatewaysOfBackend(ctx, client.ObjectKeyFromObject(service))
 }
@@ -337,16 +385,16 @@ func (r *GatewayReconciler) gatewaysOfSlice(ctx context.Context, endpoints *disc
 
 // gatewaysOfBackend maps a service to the gateways whose routes name it.
 func (r *GatewayReconciler) gatewaysOfBackend(ctx context.Context, service types.NamespacedName) []reconcile.Request {
-	return requestsFor(r.routeParents(ctx, client.MatchingFields{indexRouteBackends: service.String()}))
+	return requestsFor(r.routeParents(ctx, nil, client.MatchingFields{indexRouteBackends: service.String()}))
 }
 
 // gatewaysOfNamespace maps a namespace to the gateways its routes name.
 func (r *GatewayReconciler) gatewaysOfNamespace(ctx context.Context, namespace *corev1.Namespace) []reconcile.Request {
-	return requestsFor(r.routeParents(ctx, client.InNamespace(namespace.Name)))
+	return requestsFor(r.routeParents(ctx, nil, client.InNamespace(namespace.Name)))
 }
 
-// routeParents returns the gateways named by the listed routes.
-func (r *GatewayReconciler) routeParents(ctx context.Context, opts ...client.ListOption) []types.NamespacedName {
+// routeParents returns the gateways named by the listed routes that match.
+func (r *GatewayReconciler) routeParents(ctx context.Context, match func(*gatewayv1.HTTPRoute) bool, opts ...client.ListOption) []types.NamespacedName {
 	routes, err := listLoose[gatewayv1.HTTPRoute](ctx, r.cache, httpRouteKind, opts...)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "list httproutes to find their gateways")
@@ -354,7 +402,9 @@ func (r *GatewayReconciler) routeParents(ctx context.Context, opts ...client.Lis
 	}
 	var gateways []types.NamespacedName
 	for _, route := range routes {
-		gateways = append(gateways, routeGateways(route)...)
+		if match == nil || match(route) {
+			gateways = append(gateways, routeGateways(route)...)
+		}
 	}
 	return gateways
 }

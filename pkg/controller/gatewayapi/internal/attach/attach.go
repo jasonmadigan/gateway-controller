@@ -27,6 +27,7 @@ const (
 type world struct {
 	gateway        *gatewayv1.Gateway
 	namespaces     map[types.NamespacedName]*corev1.Namespace
+	grants         []*gatewayv1.ReferenceGrant
 	services       map[types.NamespacedName]*corev1.Service
 	endpointSlices map[types.NamespacedName][]*discoveryv1.EndpointSlice
 	secrets        map[types.NamespacedName]*corev1.Secret
@@ -84,6 +85,7 @@ func index(in *Input) (*world, error) {
 
 	indexed := &world{
 		gateway:        in.Gateway,
+		grants:         in.ReferenceGrants,
 		endpointSlices: map[types.NamespacedName][]*discoveryv1.EndpointSlice{},
 	}
 	var err error
@@ -98,6 +100,9 @@ func index(in *Input) (*world, error) {
 	}
 	if indexed.secrets, err = byName("Secret", in.Secrets); err != nil {
 		return nil, err
+	}
+	if slices.Contains(in.ReferenceGrants, nil) {
+		return nil, errors.New("attach: a ReferenceGrant given is nil")
 	}
 	if _, err = byName("EndpointSlice", in.EndpointSlices); err != nil {
 		return nil, err

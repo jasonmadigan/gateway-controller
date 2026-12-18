@@ -439,7 +439,7 @@ func TestListenerDecisions(t *testing.T) {
 		{
 			// permission is asked first, so nothing is learnt about what is
 			// in the other namespace
-			name: "a reference into another namespace, to a kind that cannot be a certificate",
+			name: "a reference into another namespace without a grant, to a kind that cannot be a certificate",
 			cluster: conformanceBase().add(suiteSecrets(), decisionGateway(listener("https", gatewayv1.HTTPSProtocolType, 443,
 				gatewayv1.SecretObjectReference{Kind: new(gatewayv1.Kind("ConfigMap")), Name: "certificate",
 					Namespace: new(gatewayv1.Namespace(webNS))}))),

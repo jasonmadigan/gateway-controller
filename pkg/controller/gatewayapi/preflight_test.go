@@ -59,7 +59,14 @@ func TestUnservedResources(t *testing.T) {
 				"gatewayclasses.v1.gateway.networking.k8s.io",
 				"gateways.v1.gateway.networking.k8s.io",
 				"httproutes.v1.gateway.networking.k8s.io",
+				"referencegrants.v1.gateway.networking.k8s.io",
 			},
+		},
+		{
+			// bundles before v1.5 serve referencegrants at v1beta1 only
+			name:   "a cluster serving every kind but referencegrants",
+			served: []string{"gatewayclasses", "gateways", "httproutes"},
+			want:   []string{"referencegrants.v1.gateway.networking.k8s.io"},
 		},
 	}
 

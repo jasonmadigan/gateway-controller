@@ -179,6 +179,38 @@ func gatewaySecrets(gateway *gatewayv1.Gateway) []types.NamespacedName {
 	return secrets
 }
 
+// gatewayGrantNamespaces returns the other namespaces the gateway's
+// listeners refer into, where a referencegrant has to allow it.
+func gatewayGrantNamespaces(gateway *gatewayv1.Gateway) []string {
+	var namespaces []string
+	for i := range gateway.Spec.Listeners {
+		tls := gateway.Spec.Listeners[i].TLS
+		if tls == nil {
+			continue
+		}
+		for _, ref := range tls.CertificateRefs {
+			if ref.Namespace != nil && string(*ref.Namespace) != gateway.Namespace {
+				namespaces = append(namespaces, string(*ref.Namespace))
+			}
+		}
+	}
+	return namespaces
+}
+
+// routeGrantNamespaces returns the other namespaces the route's backendRefs
+// refer into, where a referencegrant has to allow it.
+func routeGrantNamespaces(route *gatewayv1.HTTPRoute) []string {
+	var namespaces []string
+	for i := range route.Spec.Rules {
+		for _, ref := range route.Spec.Rules[i].BackendRefs {
+			if ref.Namespace != nil && string(*ref.Namespace) != route.Namespace {
+				namespaces = append(namespaces, string(*ref.Namespace))
+			}
+		}
+	}
+	return namespaces
+}
+
 func appendNew[T comparable](values []T, value T) []T {
 	if slices.Contains(values, value) {
 		return values

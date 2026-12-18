@@ -181,6 +181,11 @@ func TestAttachRefusesInput(t *testing.T) {
 			return in
 		}},
 		{name: "a nil Secret", input: func() *Input { in := valid(); in.Secrets = append(in.Secrets, nil); return in }},
+		{name: "a nil ReferenceGrant", input: func() *Input {
+			in := valid()
+			in.ReferenceGrants = append(in.ReferenceGrants, nil)
+			return in
+		}},
 		{name: "a nil EndpointSlice", input: func() *Input {
 			in := valid()
 			in.EndpointSlices = append(in.EndpointSlices, nil)
@@ -220,7 +225,7 @@ func TestConditionsCarryNoTransitionTime(t *testing.T) {
 func TestOrderIndependence(t *testing.T) {
 	const reorderings = 200
 
-	c := conformanceBase().add(suiteSecrets(), simpleSameNamespace())
+	c := conformanceBase().add(suiteSecrets(), wrongGrants(), simpleSameNamespace())
 	for _, other := range []*cluster{multipleGateways(), serviceTypes(true)} {
 		for _, object := range other.routes {
 			c.add(object)
@@ -236,6 +241,11 @@ func TestOrderIndependence(t *testing.T) {
 		route(infraNS, "matching", parent("same-namespace"),
 			rule(match(prefix("/")), match(header("version", "one")), backend("infra-backend-v1", 8080)),
 			rule(match(prefix("/v2")), match(header("version", "two")), backend("infra-backend-v2", 8080))),
+		route(infraNS, "invalid-reference-grant", parent("same-namespace"),
+			rule(match(prefix("/v2")), backend("app-backend-v2", 8080, gatewayv1.Namespace(appNS))),
+			rule(backend("app-backend-v1", 8080, gatewayv1.Namespace(appNS)))),
+		grant(appNS, "invalid-reference-grant",
+			grantFrom(gatewayv1.GroupName, "HTTPRoute", infraNS), grantTo("", "Service", "app-backend-v1")),
 	)
 	// routes created in the same second fall back to namespace and name
 	for _, object := range c.routes {
@@ -245,8 +255,8 @@ func TestOrderIndependence(t *testing.T) {
 	in := c.input("same-namespace")
 	out := mustAttach(t, in)
 	requireOrderFree(t, in, out, reorderings)
-	if got := len(out.Routes); got != 5 {
-		t.Fatalf("%d routes attached, want 5", got)
+	if got := len(out.Routes); got != 6 {
+		t.Fatalf("%d routes attached, want 6", got)
 	}
 
 	first, second := c.source(infraNS, "matching", 1), c.source(infraNS, "service-types", 0)

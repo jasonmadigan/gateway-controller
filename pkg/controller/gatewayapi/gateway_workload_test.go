@@ -3,6 +3,7 @@ package gatewayapi
 import (
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -114,8 +115,11 @@ func TestGatewayWorkload(t *testing.T) {
 	compiled := compiledListener(testImage)
 	before := compiled.Spec.DeepCopy()
 
-	workload := gatewayWorkload(gateway, compiled)
+	workload, unsupported := gatewayWorkload(gateway, compiled)
 
+	if len(unsupported) != 0 {
+		t.Errorf("unsupported = %v", unsupported)
+	}
 	if workload.Owner != gateway || workload.Name != testWorkload || workload.Namespace != testNamespace {
 		t.Errorf("workload = %s/%s owned by %v, want %s owned by the gateway",
 			workload.Namespace, workload.Name, workload.Owner, testWorkloadKey)
@@ -152,7 +156,7 @@ func TestGatewayWorkloadLeavesOffANameNoLabelCanHold(t *testing.T) {
 	gateway := testGateway(func(gateway *gatewayv1.Gateway) {
 		gateway.Name = strings.Repeat("g", validation.LabelValueMaxLength+1)
 	})
-	workload := gatewayWorkload(gateway, compiledListener(testImage))
+	workload, _ := gatewayWorkload(gateway, compiledListener(testImage))
 
 	if len(workload.ExtraLabels) != 0 {
 		t.Errorf("extra labels = %v, want none", workload.ExtraLabels)
@@ -179,6 +183,7 @@ func TestSetExtras(t *testing.T) {
 		extras           compile.ListenerExtras
 		wantPorts        map[string]int32
 		wantCertificates map[string][]praxis.ListenerCertificate
+		unsupported      []string
 	}{
 		{name: "a service port that is the container port", extras: compile.ListenerExtras{ServicePort: 8443}},
 		{name: "no service port", extras: compile.ListenerExtras{}},
@@ -209,6 +214,18 @@ func TestSetExtras(t *testing.T) {
 				{SecretName: "a", ServerNames: []string{"a.example.com", "*.a.example.com"}},
 			}},
 		},
+		{
+			name: "a certificate from another namespace",
+			extras: compile.ListenerExtras{ServicePort: 443, Certificates: []compile.Certificate{
+				certificate(testNamespace, "local", "local.example.com"), certificate("certs", "shared", "shared.example.com"),
+			}},
+			wantPorts: map[string]int32{"port-443": 443},
+			wantCertificates: map[string][]praxis.ListenerCertificate{
+				"port-443": {{SecretName: "local", ServerNames: []string{"local.example.com"}}},
+			},
+			unsupported: []string{"certificate Secret certs/shared is not in the Gateway's namespace, " +
+				"and a pod mounts only its own namespace's Secrets"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -216,8 +233,11 @@ func TestSetExtras(t *testing.T) {
 			t.Parallel()
 
 			workload := listening(8443)
-			setExtras(workload, testGateway(), map[string]compile.ListenerExtras{"port-443": tt.extras})
+			unsupported := setExtras(workload, testGateway(), map[string]compile.ListenerExtras{"port-443": tt.extras})
 
+			if !slices.Equal(unsupported, tt.unsupported) {
+				t.Errorf("unsupported = %q, want %q", unsupported, tt.unsupported)
+			}
 			if !maps.Equal(workload.ServicePorts, tt.wantPorts) {
 				t.Errorf("service ports = %v, want %v", workload.ServicePorts, tt.wantPorts)
 			}

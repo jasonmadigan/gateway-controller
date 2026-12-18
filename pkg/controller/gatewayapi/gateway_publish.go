@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/praxis"
 )
 
@@ -53,6 +55,8 @@ type programming struct {
 	message string
 	// unserved says why each listener that is not served is not
 	unserved map[gatewayv1.SectionName]string
+	// revision is the config revision published, empty when none was
+	revision string
 	// retry is set when nothing watched will tell that the cause has gone
 	retry time.Duration
 	// err is returned once the status is written, so the reconcile is retried
@@ -87,44 +91,83 @@ func (p programming) condition() metav1.Condition {
 // program compiles what attach decided, publishes it and reports how far it
 // got. whatever stops a new config, the one published before goes on serving,
 // unless no listener is valid and there is nothing left to serve.
-func (r *GatewayReconciler) program(ctx context.Context, gateway *gatewayv1.Gateway,
+func (r *GatewayReconciler) program(ctx context.Context, gateway *gatewayv1.Gateway, secrets []*corev1.Secret,
 	attached *attach.Output,
 ) (programming, error) {
-	compiled, err := r.Compile(attached.Gateway, compile.Options{Image: r.ProxyImage})
+	// a certificate from another namespace is served from a copy in the
+	// gateway's, and a listener whose copy's name is taken is left out
+	planned := plannedCopies(gateway, attached.Gateway, secrets)
+	copies, leftOut, err := r.readCopies(ctx, gateway, planned)
+	if err != nil {
+		return programming{}, err
+	}
+	served := servedFrom(gateway.Namespace, attached.Gateway, planned, leftOut)
+	compiled, err := r.Compile(served, compile.Options{Image: r.ProxyImage})
 	if err != nil {
 		// compile is pure, so a retry would fail the same way: the next
 		// change to the gateway or its routes is what brings another pass
 		logf.FromContext(ctx).Error(err, "compile gateway")
 		outcome := invalid("The proxy configuration could not be generated: " + err.Error())
 		outcome.unserved = unservedListeners(attached, nil)
+		maps.Copy(outcome.unserved, leftOut)
 		return outcome, nil
 	}
 	for _, rule := range compiled.Unserved {
 		r.MarkUnserved(attached, rule.Listener, rule.Source, rule.Message)
 	}
+	// made before anything is published that mounts them
+	inUse := copiesServed(gateway.Namespace, compiled, planned)
+	if err := r.writeCopies(ctx, gateway, planned, inUse, copies); err != nil {
+		// reported as a failed write of the workload is, unless it only lost a race
+		if onlyConflicts(err) {
+			return programming{}, err
+		}
+		outcome := programming{reason: reasonCertificatePublicationFailed, message: certificatePublicationFailed, err: err}
+		outcome.unserved = unservedListeners(attached, compiled)
+		maps.Copy(outcome.unserved, leftOut)
+		return outcome, nil
+	}
 
-	outcome, err := r.publishCompiled(ctx, gateway, attached, compiled)
+	outcome, err := r.publishCompiled(ctx, gateway, attached, served, compiled)
 	outcome.unserved = unservedListeners(attached, compiled)
-	return outcome, err
+	maps.Copy(outcome.unserved, leftOut)
+	if err != nil || outcome.revision == "" {
+		return outcome, err
+	}
+	// once a config is published, the copies it does not serve go, and the
+	// sources of those it does are read again, as no watch says they changed
+	if inUse.Len() > 0 {
+		outcome.retry = sooner(outcome.retry, rotationPoll)
+	}
+	return outcome, r.dropCopies(ctx, gateway, inUse)
 }
 
 // publishCompiled publishes what compile made of the gateway.
 func (r *GatewayReconciler) publishCompiled(ctx context.Context, gateway *gatewayv1.Gateway, attached *attach.Output,
-	compiled *compile.Output,
+	served *ir.Gateway, compiled *compile.Output,
 ) (programming, error) {
 	if compiled.Spec == nil {
-		// a workload left in place would go on serving listeners that are gone
+		// a workload left in place would go on serving listeners that are
+		// gone. the copies go first, as their record is one of the objects
+		if err := r.dropCopies(ctx, gateway, nil); err != nil {
+			return programming{}, err
+		}
 		if err := r.unpublish(ctx, client.ObjectKeyFromObject(gateway), nil); err != nil {
 			return programming{}, err
 		}
 		switch {
 		case attached.Gateway == nil || len(attached.Gateway.Ports) == 0:
 			return invalid("No listener can be served, so there is nothing to serve: each listener's status says why"), nil
+		case len(served.Ports) == 0:
+			return invalid("Every valid listener is left out, so there is nothing to serve: each listener's status says why"), nil
 		}
 		return invalid("No valid listener compiles to Praxis configuration, so there is nothing to serve"), nil
 	}
 
-	workload := gatewayWorkload(gateway, compiled)
+	workload, unsupported := gatewayWorkload(gateway, compiled)
+	if len(unsupported) > 0 {
+		return invalid(strings.Join(unsupported, "; ")), nil
+	}
 	outcome, err := r.publish(ctx, gateway, workload)
 	if err == nil && certificatesReadAtStartup(workload) {
 		outcome.retry = sooner(outcome.retry, rotationPoll)
@@ -189,7 +232,7 @@ func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gate
 		return programming{}, err
 	}
 
-	outcome := programming{}
+	outcome := programming{revision: rendered.Revision()}
 	if published.PrunePending {
 		outcome.retry = prunePoll
 	}
@@ -347,7 +390,8 @@ func (r *GatewayReconciler) unpublish(ctx context.Context, gateway types.Namespa
 
 // unpublishOthers deletes what the gateway published under a workload name
 // other than this one, which a move to another class of this controller
-// leaves behind. what it does not control stays.
+// leaves behind. the record of its copies stays, as the copies follow the
+// gateway's name alone, and so does what it does not control.
 func (r *GatewayReconciler) unpublishOthers(ctx context.Context, gateway *gatewayv1.Gateway, workload string) error {
 	return r.unpublish(ctx, client.ObjectKeyFromObject(gateway), func(obj client.Object) bool {
 		if !metav1.IsControlledBy(obj, gateway) {
@@ -357,6 +401,9 @@ func (r *GatewayReconciler) unpublishOthers(ctx context.Context, gateway *gatewa
 		// configmaps are listed as metadata
 		if _, ok := obj.(*metav1.PartialObjectMetadata); !ok {
 			return name == workload
+		}
+		if name == copyRecordName(gateway.Name) {
+			return true
 		}
 		// the workload's configmaps, with those of an earlier mount layout,
 		// which pruneOrphanConfigMaps deletes once the deployment has rolled out

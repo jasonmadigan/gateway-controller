@@ -35,6 +35,7 @@ func secretGateway(name string, listeners ...gatewayv1.Listener) *gatewayv1.Gate
 }
 
 func TestGatewayConformance(t *testing.T) {
+	webCertificateRef := &ir.SecretRef{Namespace: webNS, Name: webCertificate}
 	addListener := gateway("gateway-add-listener",
 		listener("https", gatewayv1.HTTPSProtocolType, 443, gatewayv1.Hostname("secure.test.com"),
 			gatewayv1.NamespacesFromAll, certificateRef(infraCertificate, infraNS)))
@@ -200,6 +201,36 @@ func TestGatewayConformance(t *testing.T) {
 			},
 		},
 		{
+			name: "GatewaySecretInvalidReferenceGrant",
+			cluster: conformanceBase().add(suiteSecrets(), secretGateway("gateway-secret-invalid-reference-grant"),
+				grant(appNS, "reference-grant-wrong-namespace",
+					grantFrom(gatewayv1.GroupName, "Gateway", infraNS), grantTo("", "Secret", webCertificate)),
+				grant(webNS, "reference-grant-wrong-from-group",
+					grantFrom("not-the-group-youre-looking-for", "Gateway", infraNS), grantTo("", "Secret", webCertificate)),
+				grant(webNS, "reference-grant-wrong-from-kind",
+					grantFrom(gatewayv1.GroupName, "HTTPRoute", infraNS), grantTo("", "Secret", webCertificate)),
+				grant(webNS, "reference-grant-wrong-from-namespace",
+					grantFrom(gatewayv1.GroupName, "Gateway", "not-the-namespace-youre-looking-for"),
+					grantTo("", "Secret", webCertificate)),
+				grant(webNS, "reference-grant-wrong-to-group",
+					grantFrom(gatewayv1.GroupName, "Gateway", infraNS),
+					grantTo("not-the-group-youre-looking-for", "Secret", "not-the-certificate-youre-looking-for")),
+				grant(webNS, "reference-grant-wrong-to-kind",
+					grantFrom(gatewayv1.GroupName, "Gateway", infraNS), grantTo("", "Service", webCertificate)),
+				grant(webNS, "reference-grant-wrong-to-name",
+					grantFrom(gatewayv1.GroupName, "Gateway", infraNS),
+					grantTo("", "Secret", "not-the-certificate-youre-looking-for"))),
+			gateway:  "gateway-secret-invalid-reference-grant",
+			accepted: gatewayAcceptedWant,
+			listeners: []listenerWant{{
+				name: "https", kinds: httpRouteKinds,
+				conditions: []want{
+					listenerAccepted, unresolvedListener(gatewayv1.ListenerReasonRefNotPermitted), notConflicted,
+				},
+			}},
+			served: nothingServed,
+		},
+		{
 			name: "GatewaySecretMissingReferenceGrant",
 			cluster: conformanceBase().add(suiteSecrets(), secretGateway("gateway-secret-missing-reference-grant",
 				listener("https-nonexistent-secret", gatewayv1.HTTPSProtocolType, 443,
@@ -216,6 +247,32 @@ func TestGatewayConformance(t *testing.T) {
 				}},
 			},
 			served: nothingServed,
+		},
+		{
+			name: "GatewaySecretReferenceGrantAllInNamespace",
+			cluster: conformanceBase().add(suiteSecrets(), secretGateway("gateway-secret-reference-grant-all-in-namespace"),
+				grant(webNS, "reference-grant-all-in-namespace",
+					grantFrom(gatewayv1.GroupName, "Gateway", infraNS), grantTo("", "Secret", ""))),
+			gateway:   "gateway-secret-reference-grant-all-in-namespace",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("https", 0)},
+			served: func(*cluster) *ir.Gateway {
+				return &ir.Gateway{Ports: []ir.Port{port(443, ir.ProtocolHTTPS,
+					servedListener("https", "", webCertificateRef))}}
+			},
+		},
+		{
+			name: "GatewaySecretReferenceGrantSpecific",
+			cluster: conformanceBase().add(suiteSecrets(), secretGateway("gateway-secret-reference-grant-specific"),
+				grant(webNS, "reference-grant-specific",
+					grantFrom(gatewayv1.GroupName, "Gateway", infraNS), grantTo("", "Secret", webCertificate))),
+			gateway:   "gateway-secret-reference-grant-specific",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("https", 0)},
+			served: func(*cluster) *ir.Gateway {
+				return &ir.Gateway{Ports: []ir.Port{port(443, ir.ProtocolHTTPS,
+					servedListener("https", "", webCertificateRef))}}
+			},
 		},
 		{
 			name: "GatewayWithAttachedRoutes/one route",

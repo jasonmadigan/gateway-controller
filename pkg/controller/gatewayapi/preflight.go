@@ -22,7 +22,7 @@ import (
 // needs has to be served and what it watches has to be permitted.
 
 // what the layer needs served, all at gatewayv1.GroupVersion
-var requiredResources = []string{"gatewayclasses", "gateways", "httproutes"}
+var requiredResources = []string{"gatewayclasses", "gateways", "httproutes", "referencegrants"}
 
 // what its controllers watch, in the manager's cache or the layer's own. a
 // kind gains an entry here with the controller that watches it, alongside the
@@ -31,6 +31,7 @@ var watchedResources = []schema.GroupResource{
 	{Group: gatewayv1.GroupName, Resource: "gatewayclasses"},
 	{Group: gatewayv1.GroupName, Resource: "gateways"},
 	{Group: gatewayv1.GroupName, Resource: "httproutes"},
+	{Group: gatewayv1.GroupName, Resource: "referencegrants"},
 	{Group: corev1.GroupName, Resource: "services"},
 	{Group: corev1.GroupName, Resource: "configmaps"},
 	{Group: corev1.GroupName, Resource: "namespaces"},

@@ -43,10 +43,18 @@ func (w *world) certificate(ref gatewayv1.SecretObjectReference) (*ir.SecretRef,
 	}
 	group, kind := deref(ref.Group, groupCore), deref(ref.Kind, kindSecret)
 
-	if key.Namespace != w.gateway.Namespace {
+	allowed := w.permitted(reference{
+		fromKind:      kindGateway,
+		fromNamespace: w.gateway.Namespace,
+		group:         group,
+		kind:          kind,
+		namespace:     key.Namespace,
+		name:          ref.Name,
+	})
+	if !allowed {
 		return nil, &listenerFinding{
 			reason: gatewayv1.ListenerReasonRefNotPermitted,
-			message: fmt.Sprintf("%s %s is in another namespace and Gateways in %s cannot refer to it",
+			message: fmt.Sprintf("%s %s is in another namespace and no ReferenceGrant there lets Gateways in %s refer to it",
 				describeKind(group, kind), key, w.gateway.Namespace),
 		}
 	}

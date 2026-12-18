@@ -21,6 +21,9 @@ type Input struct {
 	Routes []*gatewayv1.HTTPRoute
 	// Namespaces are the namespaces of the Gateway and of Routes.
 	Namespaces []*corev1.Namespace
+	// ReferenceGrants are the grants in every namespace a route or a
+	// listener refers into.
+	ReferenceGrants []*gatewayv1.ReferenceGrant
 	// Services, EndpointSlices and Secrets are the referenced objects that
 	// exist. A reference to one that is absent here does not resolve.
 	Services       []*corev1.Service

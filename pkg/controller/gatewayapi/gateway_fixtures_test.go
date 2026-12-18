@@ -144,10 +144,14 @@ func theirs() metav1.Condition {
 type translation struct {
 	// what attach was given on its last call
 	input *attach.Input
+	// what compile was given on its last call
+	compiledFrom *ir.Gateway
 	// changes what attach returns
 	attached func(*attach.Output)
 	// replaces what compile returns
 	compiled *compile.Output
+	// replaces what compile returns, from what it is given
+	compileFrom func(*ir.Gateway) *compile.Output
 	// the calls made to MarkUnserved
 	unserved []compile.Unserved
 	// returned by the step of that name
@@ -230,11 +234,15 @@ func (tr *translation) markUnserved(attached *attach.Output, listener string, ru
 }
 
 func (tr *translation) compile(gateway *ir.Gateway, opts compile.Options) (*compile.Output, error) {
+	tr.compiledFrom = gateway
 	if tr.compileErr != nil {
 		return nil, tr.compileErr
 	}
 	if tr.compiled != nil {
 		return tr.compiled, nil
+	}
+	if tr.compileFrom != nil {
+		return tr.compileFrom(gateway), nil
 	}
 	return compiledListener(opts.Image), nil
 }
@@ -415,6 +423,8 @@ func asRaw(t *testing.T, obj client.Object) *unstructured.Unstructured {
 		kind = gatewayKind
 	case *gatewayv1.HTTPRoute:
 		kind = httpRouteKind
+	case *gatewayv1.ReferenceGrant:
+		kind = referenceGrantKind
 	default:
 		t.Fatalf("asRaw(%T): not a kind the layer reads raw", obj)
 	}

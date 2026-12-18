@@ -28,6 +28,7 @@ var supportedFeatures = []features.FeatureName{
 	features.SupportHTTPRoutePortRedirect,
 	features.SupportHTTPRouteResponseHeaderModification,
 	features.SupportHTTPRouteSchemeRedirect,
+	features.SupportReferenceGrant,
 }
 
 func SupportedFeatures() []features.FeatureName {

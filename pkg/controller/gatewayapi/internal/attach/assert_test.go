@@ -148,6 +148,7 @@ func requireOrderFree(t *testing.T, in *Input, out *Output, reorderings int) {
 		reordered := *in
 		reordered.Routes = shuffle(rng, in.Routes)
 		reordered.Namespaces = shuffle(rng, in.Namespaces)
+		reordered.ReferenceGrants = shuffle(rng, in.ReferenceGrants)
 		reordered.Services = shuffle(rng, in.Services)
 		reordered.EndpointSlices = shuffle(rng, in.EndpointSlices)
 		reordered.Secrets = shuffle(rng, in.Secrets)
@@ -169,13 +170,16 @@ func shuffle[Item any](rng *rand.Rand, items []Item) []Item {
 
 // snapshot deep copies every object an Input points to.
 func snapshot(in *Input) []any {
-	copies := make([]any, 0, 2+len(in.Routes)+len(in.Namespaces)+
+	copies := make([]any, 0, 2+len(in.Routes)+len(in.Namespaces)+len(in.ReferenceGrants)+
 		len(in.Services)+len(in.EndpointSlices)+len(in.Secrets))
 	copies = append(copies, in.ControllerName, in.Gateway.DeepCopy())
 	for _, route := range in.Routes {
 		copies = append(copies, route.DeepCopy())
 	}
 	for _, object := range in.Namespaces {
+		copies = append(copies, object.DeepCopy())
+	}
+	for _, object := range in.ReferenceGrants {
 		copies = append(copies, object.DeepCopy())
 	}
 	for _, object := range in.Services {

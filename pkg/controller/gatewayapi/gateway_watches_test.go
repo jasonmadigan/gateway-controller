@@ -16,7 +16,8 @@ import (
 )
 
 // watchedCluster is what the watch mappings are tested against: two gateways
-// of the test class in infra, and routes in apps and backends that name them.
+// of the test class in infra, one of which takes its certificate from certs,
+// and routes in apps and backends that name them.
 func watchedCluster(t *testing.T) (*GatewayReconciler, map[string]client.Object) {
 	t.Helper()
 
@@ -30,7 +31,14 @@ func watchedCluster(t *testing.T) (*GatewayReconciler, map[string]client.Object)
 		return ref
 	}
 
-	edge := testGateway()
+	edge := testGateway(func(gateway *gatewayv1.Gateway) {
+		gateway.Spec.Listeners = append(gateway.Spec.Listeners, gatewayv1.Listener{
+			Name: "https", Port: 8443, Protocol: gatewayv1.HTTPSProtocolType,
+			TLS: &gatewayv1.ListenerTLSConfig{CertificateRefs: []gatewayv1.SecretObjectReference{
+				{Name: "shared", Namespace: inNamespace("certs")},
+			}},
+		})
+	})
 	plain := testGateway(func(gateway *gatewayv1.Gateway) { gateway.Name, gateway.UID = "plain", "plain-uid" })
 	theirsGateway := testGateway(func(gateway *gatewayv1.Gateway) {
 		gateway.Name, gateway.Namespace, gateway.Spec.GatewayClassName = "theirs", "apps", "other"
@@ -90,6 +98,30 @@ func TestGatewaysOfClass(t *testing.T) {
 	r, _ := watchedCluster(t)
 
 	requireRequests(t, "the class", r.gatewaysOfClass(t.Context(), asRaw(t, testClass(ControllerName))), requests("edge", "plain"))
+}
+
+func TestGatewaysOfGrant(t *testing.T) {
+	t.Parallel()
+
+	r, _ := watchedCluster(t)
+	grant := func(namespace, kind, from string) *gatewayv1.ReferenceGrant {
+		return &gatewayv1.ReferenceGrant{
+			ObjectMeta: metav1.ObjectMeta{Name: "grant", Namespace: namespace},
+			Spec: gatewayv1.ReferenceGrantSpec{From: []gatewayv1.ReferenceGrantFrom{{
+				Group: gatewayv1.GroupName, Kind: gatewayv1.Kind(kind), Namespace: gatewayv1.Namespace(from),
+			}}},
+		}
+	}
+	other := grant("backends", kindHTTPRoute, "apps")
+	other.Spec.From[0].Group = "example.net"
+
+	requireRequests(t, "a grant to routes", r.gatewaysOfGrant(t.Context(), asRaw(t, grant("backends", kindHTTPRoute, "apps"))),
+		requests("edge"))
+	requireRequests(t, "a grant to gateways", r.gatewaysOfGrant(t.Context(), asRaw(t, grant("certs", kindGateway, testNamespace))),
+		requests("edge"))
+	requireRequests(t, "a grant into a namespace nothing refers to",
+		r.gatewaysOfGrant(t.Context(), asRaw(t, grant("elsewhere", kindHTTPRoute, "apps"))), requests())
+	requireRequests(t, "a grant to another group's kinds", r.gatewaysOfGrant(t.Context(), asRaw(t, other)), requests())
 }
 
 func TestGatewaysOfBackend(t *testing.T) {

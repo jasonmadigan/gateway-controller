@@ -116,9 +116,17 @@ func (w *world) resolve(namespace string, ref gatewayv1.BackendObjectReference) 
 	}
 
 	name := fmt.Sprintf("Service %s", key)
-	if key.Namespace != namespace {
+	allowed := w.permitted(reference{
+		fromKind:      kindHTTPRoute,
+		fromNamespace: namespace,
+		group:         group,
+		kind:          kind,
+		namespace:     key.Namespace,
+		name:          ref.Name,
+	})
+	if !allowed {
 		return invalid(gatewayv1.RouteReasonRefNotPermitted,
-			"%s is in another namespace and HTTPRoutes in %s cannot refer to it", name, namespace)
+			"%s is in another namespace and no ReferenceGrant there lets HTTPRoutes in %s refer to it", name, namespace)
 	}
 
 	service, found := w.services[key]

@@ -33,9 +33,20 @@ type listenerState struct {
 	defect *listenerFinding
 	// conflict is what it shares with another listener and may not.
 	conflict *listenerFinding
+	// split is that it asks for request filters and another listener on its
+	// port does not ask for the same.
+	split *listenerFinding
 	// unresolved are the references that do not resolve.
 	unresolved  []listenerFinding
 	certificate *ir.SecretRef
+	// guards says it asks for request filters.
+	guards bool
+	// requested are the request filters it asks for, as they are compared
+	// across a port, and policies are the Policies they name, in order.
+	requested, policies []string
+	// unguarded says a request filter does not resolve, so requests would
+	// pass without it.
+	unguarded bool
 	// overlaps names the HTTPS listeners on the port that take some of the
 	// same hosts.
 	overlaps []string
@@ -63,6 +74,7 @@ func (w *world) listeners(withheld bool) []*listenerState {
 		states = append(states, state)
 	}
 	markConflicts(states)
+	markSplitFilters(states)
 	markOverlaps(states)
 	return states
 }
@@ -72,6 +84,7 @@ func (w *world) listener(spec *gatewayv1.Listener) *listenerState {
 		spec:     spec,
 		hostname: string(orDefault(spec.Hostname, "")),
 		protocol: servedProtocol(spec.Protocol),
+		guards:   len(w.filters[spec.Name]) > 0,
 	}
 
 	var badKinds []listenerFinding
@@ -87,10 +100,13 @@ func (w *world) listener(spec *gatewayv1.Listener) *listenerState {
 
 	var badPolicy *listenerFinding
 	state.from, state.selector, badPolicy = namespacePolicy(spec.AllowedRoutes)
-	state.defect = cmp.Or(w.tlsDefect(spec, state.protocol), badPolicy)
+	filters := w.requestFilters(spec.Name)
+	state.defect = cmp.Or(w.tlsDefect(spec, state.protocol), badPolicy, filters.defect)
 	if state.protocol == ir.ProtocolHTTPS && spec.TLS != nil {
 		state.certificate, state.unresolved = w.certificates(spec.TLS.CertificateRefs)
 	}
+	state.requested, state.policies, state.unguarded = filters.requested, filters.policies, len(filters.unresolved) > 0
+	state.unresolved = append(state.unresolved, filters.unresolved...)
 	state.unresolved = append(state.unresolved, badKinds...)
 	return state
 }
@@ -271,7 +287,7 @@ func markOverlaps(states []*listenerState) {
 
 // valid reports whether the listener is accepted.
 func (s *listenerState) valid() bool {
-	return s.defect == nil && s.conflict == nil
+	return s.defect == nil && s.conflict == nil && s.split == nil
 }
 
 // takesRoutes reports whether HTTPRoutes may attach at all.
@@ -282,7 +298,7 @@ func (s *listenerState) takesRoutes() bool {
 // serving reports whether the listener goes into the intermediate form.
 // Route kinds it names and cannot take do not stop it serving the others.
 func (s *listenerState) serving() bool {
-	if s.withheld || !s.valid() {
+	if s.withheld || !s.valid() || s.unguarded {
 		return false
 	}
 	return s.protocol == ir.ProtocolHTTP || s.certificate != nil
@@ -313,6 +329,8 @@ func (s *listenerState) accepted(generation int64) metav1.Condition {
 		// the port is taken from it, which the api names PortUnavailable
 		return newCondition(gatewayv1.ListenerConditionAccepted, false, gatewayv1.ListenerReasonPortUnavailable,
 			generation, s.conflict.message)
+	case s.split != nil:
+		return newCondition(gatewayv1.ListenerConditionAccepted, false, s.split.reason, generation, s.split.message)
 	}
 	return newCondition(gatewayv1.ListenerConditionAccepted, true, gatewayv1.ListenerReasonAccepted,
 		generation, "Listener is valid")
@@ -336,8 +354,13 @@ func (s *listenerState) conflicted(generation int64) metav1.Condition {
 	if s.conflict != nil {
 		return newCondition(gatewayv1.ListenerConditionConflicted, true, s.conflict.reason, generation, s.conflict.message)
 	}
+	message := "No conflict with another listener"
+	if s.split != nil {
+		// the api has this condition for hostnames and protocols alone
+		message = "No hostname or protocol conflict with another listener: Accepted says what it shares its port with"
+	}
 	return newCondition(gatewayv1.ListenerConditionConflicted, false, gatewayv1.ListenerReasonNoConflicts,
-		generation, "No conflict with another listener")
+		generation, message)
 }
 
 // gatewayAccepted follows the api: a Gateway stands while one listener does,
@@ -354,8 +377,11 @@ func gatewayAccepted(generation int64, refusal *gatewayFinding, states []*listen
 			continue
 		}
 		reason := gatewayv1.ListenerReasonPortUnavailable
-		if state.defect != nil {
+		switch {
+		case state.defect != nil:
 			reason = state.defect.reason
+		case state.conflict == nil:
+			reason = state.split.reason
 		}
 		invalid = append(invalid, fmt.Sprintf("%s (%s)", state.spec.Name, reason))
 	}

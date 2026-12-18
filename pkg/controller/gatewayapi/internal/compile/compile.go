@@ -128,13 +128,17 @@ func compilePort(port *ir.Port, name string, markerLimit int) (*compiledPort, er
 	if port.Protocol != ir.ProtocolHTTP && port.Protocol != ir.ProtocolHTTPS {
 		return nil, fmt.Errorf("unknown protocol %q", port.Protocol)
 	}
-	hostnames := make([]string, 0, len(port.Listeners))
+	hostnames := make([]string, 0, len(port.Listeners)+len(port.Withheld))
 	for at := range port.Listeners {
 		listener := &port.Listeners[at]
 		if port.Protocol == ir.ProtocolHTTP && listener.Certificate != nil {
 			return nil, fmt.Errorf("http listener %q has a certificate", listener.Name)
 		}
 		hostnames = append(hostnames, strings.ToLower(listener.Hostname))
+	}
+	// a withheld listener is ranked with them, after their indices
+	for at := range port.Withheld {
+		hostnames = append(hostnames, strings.ToLower(port.Withheld[at].Hostname))
 	}
 	return compileListeners(port, name, listenerRanks(hostnames), markerLimit)
 }
@@ -183,29 +187,32 @@ func compileListeners(port *ir.Port, name string, ranks []int, markerLimit int) 
 
 // listenerBlockers are the catch-alls of the listeners that a less specific
 // listener with routes overlaps: each answers 404 to what its listener's own
-// rules do not take, which gateway api never gives a less specific listener
+// rules do not take, which gateway api never gives a less specific listener.
+// a withheld listener has one too, and no rules, so that all of what is its
+// is answered 404
 func listenerBlockers(port *ir.Port, units []*unit, refused map[int]string, ranks []int) ([]*unit, error) {
-	var blockers []*unit
-	for at := range port.Listeners {
-		listener := &port.Listeners[at]
-		host := strings.ToLower(listener.Hostname)
-		if _, left := refused[at]; left || host == "" {
-			continue
-		}
-		overlapped := false
+	// overlapped reports whether a served listener with routes is less
+	// specific than the one ranked at the index and takes its host too
+	overlapped := func(at int, host string) bool {
 		for other := range port.Listeners {
-			_, otherLeft := refused[other]
-			overlapped = overlapped || !otherLeft && ranks[other] > ranks[at] &&
+			if _, left := refused[other]; !left && ranks[other] > ranks[at] &&
 				hostCovers(strings.ToLower(port.Listeners[other].Hostname), host) &&
-				slices.ContainsFunc(units, func(attached *unit) bool { return attached.attachedTo(other) })
+				slices.ContainsFunc(units, func(attached *unit) bool { return attached.attachedTo(other) }) {
+				return true
+			}
 		}
-		if !overlapped {
-			continue
+		return false
+	}
+	var blockers []*unit
+	block := func(at int, listener *ir.Listener) error {
+		host := strings.ToLower(listener.Hostname)
+		if host == "" || !overlapped(at, host) {
+			return nil
 		}
 		catchAll := ir.Match{Path: ir.PathMatch{Type: ir.PathPrefix, Value: "/"}}
 		compiled, err := compileMatch(&catchAll)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		blockers = append(blockers, &unit{
 			name:        blockerName(listener.Name),
@@ -214,6 +221,28 @@ func listenerBlockers(port *ir.Port, units []*unit, refused map[int]string, rank
 			matches:     []match{compiled},
 			blocker:     listener,
 		})
+		return nil
+	}
+
+	for at := range port.Listeners {
+		if _, left := refused[at]; left {
+			continue
+		}
+		if err := block(at, &port.Listeners[at]); err != nil {
+			return nil, err
+		}
+	}
+	for at := range port.Withheld {
+		withheld := &port.Withheld[at]
+		// a hostname a served listener has is that listener's
+		if slices.ContainsFunc(port.Listeners, func(served ir.Listener) bool {
+			return strings.EqualFold(served.Hostname, withheld.Hostname)
+		}) {
+			continue
+		}
+		if err := block(len(port.Listeners)+at, &ir.Listener{Name: withheld.Name, Hostname: withheld.Hostname}); err != nil {
+			return nil, err
+		}
 	}
 	return blockers, nil
 }
@@ -327,6 +356,8 @@ type filter struct {
 	tag        string
 	// method gates a filter before the router on the request's method
 	method string
+	// policy names the Policy the entry runs, in place of a filter of its own
+	policy string
 }
 
 func (p *pipeline) chains(prefix string) ([]praxisv1alpha1.ProxyFilterChain, error) {
@@ -346,7 +377,33 @@ func (p *pipeline) chains(prefix string) ([]praxisv1alpha1.ProxyFilterChain, err
 		}
 		chains = append(chains, chain)
 	}
-	return chains, nil
+	policies, err := p.policies()
+	if err != nil || len(policies) == 0 {
+		return chains, err
+	}
+	guard, err := newChain(prefix+"-policies", policies)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Insert(chains, 0, guard), nil
+}
+
+// policies are the port's, in order. praxis takes no condition on one, so
+// they run ahead of the router, on every request
+func (p *pipeline) policies() ([]filter, error) {
+	names := p.port.Policies
+	if len(names) > maxChainFilters {
+		return nil, fmt.Errorf("%d policies, and a chain holds %d filters", len(names), maxChainFilters)
+	}
+	entries := make([]filter, 0, len(names))
+	for at, name := range names {
+		if name == "" {
+			return nil, fmt.Errorf("policy %d has no name", at+1)
+		}
+		// a policy's name can hold what an entry's may not
+		entries = append(entries, filter{name: "policy-" + strconv.Itoa(at+1), policy: name})
+	}
+	return entries, nil
 }
 
 // filters returns the routing filters, then the scoped ones
@@ -410,6 +467,14 @@ func (p *pipeline) methodCarriers() []filter {
 func newChain(name string, filters []filter) (praxisv1alpha1.ProxyFilterChain, error) {
 	chain := praxisv1alpha1.ProxyFilterChain{Name: name, Filters: make([]praxisv1alpha1.FilterEntry, 0, len(filters))}
 	for _, from := range filters {
+		if from.policy != "" {
+			// in the workload's namespace, which is the gateway's
+			chain.Filters = append(chain.Filters, praxisv1alpha1.FilterEntry{
+				Name: from.name,
+				Ref:  &praxisv1alpha1.FilterReference{Group: praxisv1alpha1.Group, Kind: praxisv1alpha1.PolicyKind, Name: from.policy},
+			})
+			continue
+		}
 		raw, err := json.Marshal(from.config)
 		if err != nil {
 			return chain, fmt.Errorf("filter %q: %w", from.name, err)

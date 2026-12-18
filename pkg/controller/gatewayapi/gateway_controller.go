@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
@@ -78,6 +79,7 @@ type GatewayReconciler struct {
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;update;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=list;patch
+// +kubebuilder:rbac:groups=praxis.io,resources=policies,verbs=get;list;watch
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	return requeueConflicts(r.reconcile(ctx, req))
@@ -95,7 +97,7 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, r.release(ctx, req.NamespacedName)
 	}
-	gateway, unknown, err := decode[gatewayv1.Gateway](rawGateway)
+	gateway, filters, unknown, err := decodeGateway(rawGateway)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -143,7 +145,7 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		)
 	}
 
-	found, err := r.gather(ctx, gateway)
+	found, err := r.gather(ctx, gateway, filters)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -151,7 +153,7 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("attach: %w", err)
 	}
-	outcome, err := r.program(ctx, gateway, found.Secrets, attached)
+	outcome, err := r.program(ctx, gateway, found, attached)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -199,6 +201,16 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	retry := outcome.retry
 	if certificatePending(attached.Listeners) {
 		retry = sooner(retry, certificatePoll)
+	}
+	// nor what a policy reads from a secret or a configmap: one that is
+	// missing is looked for again, and those that are there are read again
+	// now and then, as a listener is not to go on being served once one goes
+	missing, present := sourcesRead(found.Policies, found.PolicyProblems)
+	if missing {
+		retry = sooner(retry, certificatePoll)
+	}
+	if present {
+		retry = sooner(retry, rotationPoll)
 	}
 	if gate.retry > 0 {
 		retry = sooner(retry, gate.retry)
@@ -293,6 +305,10 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(classChanges())).
 		Watches(raw(httpRouteKind), handler.EnqueueRequestsFromMapFunc(r.gatewaysOfRoute)).
 		Watches(raw(referenceGrantKind), handler.EnqueueRequestsFromMapFunc(r.gatewaysOfGrant)).
+		// its document reaches the pods through the publisher, which a
+		// change to what it says has to bring round again
+		Watches(&praxisv1alpha1.Policy{}, handler.EnqueueRequestsFromMapFunc(r.gatewaysOfPolicy),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		WatchesRawSource(source.Kind(backends, &corev1.Service{},
 			handler.TypedEnqueueRequestsFromMapFunc(r.gatewaysOfService))).
 		WatchesRawSource(source.Kind(backends, &discoveryv1.EndpointSlice{},
@@ -355,6 +371,22 @@ func (r *GatewayReconciler) gatewaysOfClass(ctx context.Context, obj client.Obje
 	gateways := rawList(gatewayKind)
 	if err := r.cache.List(ctx, gateways, client.MatchingFields{indexGatewayClass: obj.GetName()}); err != nil {
 		logf.FromContext(ctx).Error(err, "list gateways of class", "name", obj.GetName())
+		return nil
+	}
+	names := make([]types.NamespacedName, 0, len(gateways.Items))
+	for i := range gateways.Items {
+		names = append(names, client.ObjectKeyFromObject(&gateways.Items[i]))
+	}
+	return requestsFor(names)
+}
+
+// gatewaysOfPolicy maps a policy to the gateways beside it whose listeners'
+// request filters name it.
+func (r *GatewayReconciler) gatewaysOfPolicy(ctx context.Context, obj client.Object) []reconcile.Request {
+	gateways := rawList(gatewayKind)
+	if err := r.cache.List(ctx, gateways, client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{indexGatewayPolicies: obj.GetName()}); err != nil {
+		logf.FromContext(ctx).Error(err, "list gateways of policy", "name", obj.GetName(), "namespace", obj.GetNamespace())
 		return nil
 	}
 	names := make([]types.NamespacedName, 0, len(gateways.Items))

@@ -228,6 +228,9 @@ func TestUnservedListeners(t *testing.T) {
 			// valid, and left out as its certificate does not resolve
 			listener("uncertified", valid, condition(string(gatewayv1.ListenerConditionResolvedRefs),
 				metav1.ConditionFalse, string(gatewayv1.ListenerReasonInvalidCertificateRef))),
+			// valid, and left out as a request filter of its does not resolve
+			listener("unguarded", valid, condition(string(gatewayv1.ListenerConditionResolvedRefs),
+				metav1.ConditionFalse, string(attach.ReasonInvalidListenerFilterRef))),
 			// valid, and left out for a reason attach does not report
 			listener("unexplained", valid),
 		},
@@ -249,6 +252,7 @@ func TestUnservedListeners(t *testing.T) {
 		"https-b":     "Nothing on port 443 compiles to Praxis configuration, so the listener is not served",
 		"bad":         "The listener is not valid, so it is not served",
 		"uncertified": "The listener's certificate does not resolve, so it is not served",
+		"unguarded":   "A request filter of the listener does not resolve, so it is not served",
 		"unexplained": "The listener is not served",
 	}
 	if got := unservedListeners(attached, compiled); !maps.Equal(got, want) {
@@ -256,7 +260,8 @@ func TestUnservedListeners(t *testing.T) {
 	}
 	// without compile's word, only attach's counts
 	if got, want := unservedListeners(attached, nil), map[gatewayv1.SectionName]string{
-		"bad": want["bad"], "uncertified": want["uncertified"], "unexplained": want["unexplained"],
+		"bad": want["bad"], "uncertified": want["uncertified"], "unguarded": want["unguarded"],
+		"unexplained": want["unexplained"],
 	}; !maps.Equal(got, want) {
 		t.Errorf("unservedListeners() before compile = %v, want %v", got, want)
 	}

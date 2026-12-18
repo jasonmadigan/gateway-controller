@@ -91,3 +91,11 @@ rules:
   - gateways/finalizers
   verbs:
   - update
+- apiGroups:
+  - praxis.io
+  resources:
+  - policies
+  verbs:
+  - get
+  - list
+  - watch

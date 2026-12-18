@@ -70,10 +70,11 @@ func oracle(port *ir.Port, skip func(listener string, source ir.RuleSource) bool
 
 // oracleBest is the rule match a port serves a request from, nil for none:
 // gateway api gives the request to the most specific listener whose hostname
-// fits it, and serves it from that listener's routes alone
+// fits it, and serves it from that listener's routes alone. a request that
+// is a withheld listener's is served from none
 func oracleBest(port *ir.Port, skip func(listener string, source ir.RuleSource) bool, req request) *oracleHit {
 	at, found := oracleListener(port, req.host)
-	if !found {
+	if !found || oracleWithheld(port, req.host, port.Listeners[at].Hostname) {
 		return nil
 	}
 	listener := &port.Listeners[at]
@@ -180,6 +181,19 @@ func oracleListener(port *ir.Port, sni string) (int, bool) {
 		}
 	}
 	return best, found
+}
+
+// oracleWithheld reports whether a request is a withheld listener's rather
+// than the served listener's whose hostname is given: one whose hostname
+// fits the request too and is the more specific of the two
+func oracleWithheld(port *ir.Port, host, served string) bool {
+	for _, withheld := range port.Withheld {
+		if withheld.Hostname != "" && host != "" && oracleHostFits(withheld.Hostname, host) &&
+			oracleMoreSpecific(withheld.Hostname, served) {
+			return true
+		}
+	}
+	return false
 }
 
 // oracleMoreSpecific orders listener hostnames: exact, then the wildcard with

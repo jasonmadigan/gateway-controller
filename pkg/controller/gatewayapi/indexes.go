@@ -4,15 +4,20 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 )
 
 const (
@@ -24,6 +29,8 @@ const (
 	indexRouteBackends = ".spec.rules.backendRefs.service"
 	// gateways by the name of their class
 	indexGatewayClass = ".spec.gatewayClassName"
+	// gateways by the name of every policy their listeners' request filters name
+	indexGatewayPolicies = ".spec.listeners.filters.requests.policy"
 	// configmaps, serviceaccounts, deployments and services by the name of the
 	// gateway that controls them
 	indexOwnerGateway = ".metadata.ownerReferences.gateway"
@@ -54,6 +61,7 @@ func setupIndexes(ctx context.Context, shared, backends client.FieldIndexer) err
 		{shared, raw(httpRouteKind), indexRouteStatuses, routeStatusKeys},
 		{shared, raw(httpRouteKind), indexRouteBackends, routeBackendKeys},
 		{shared, raw(gatewayKind), indexGatewayClass, gatewayClassKeys},
+		{shared, raw(gatewayKind), indexGatewayPolicies, gatewayPolicyKeys},
 		{shared, configMapMeta(), indexOwnerGateway, ownerGatewayKeys},
 		{shared, metaOf(kindServiceAccount), indexOwnerGateway, ownerGatewayKeys},
 		{shared, &appsv1.Deployment{}, indexOwnerGateway, ownerGatewayKeys},
@@ -176,6 +184,35 @@ func routeServices(route *gatewayv1.HTTPRoute) []types.NamespacedName {
 		}
 	}
 	return services
+}
+
+// gatewayPolicyKeys indexes a raw gateway by the policies its listeners'
+// request filters name, which are in its own namespace.
+func gatewayPolicyKeys(obj client.Object) []string {
+	rawGateway, isRaw := obj.(*unstructured.Unstructured)
+	if !isRaw {
+		return nil
+	}
+	_, filters, _, err := decodeGateway(rawGateway)
+	if err != nil {
+		return nil
+	}
+	return filterPolicies(filters)
+}
+
+// filterPolicies returns the names of the policies that listeners' request
+// filters name, each once and in order.
+func filterPolicies(filters map[gatewayv1.SectionName][]attach.ListenerFilter) []string {
+	var names []string
+	for _, requests := range filters {
+		for _, filter := range requests {
+			ref := filter.ExtensionRef
+			if ref != nil && ref.Group == praxisv1alpha1.Group && ref.Kind == praxisv1alpha1.PolicyKind {
+				names = append(names, string(ref.Name))
+			}
+		}
+	}
+	return sorted(names, strings.Compare)
 }
 
 // gatewaySecrets returns the secrets the gateway's listeners name as certificates.

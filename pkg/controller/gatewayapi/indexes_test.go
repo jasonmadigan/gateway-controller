@@ -11,6 +11,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
 
 func TestParentGateway(t *testing.T) {
@@ -181,6 +183,39 @@ func TestGatewayClassIndex(t *testing.T) {
 	}
 	if got := gatewayClassKeys(&corev1.Service{}); got != nil {
 		t.Errorf("class of another kind = %v", got)
+	}
+}
+
+func TestGatewayPolicyIndex(t *testing.T) {
+	t.Parallel()
+
+	gateway := asRaw(t, testGateway(func(gateway *gatewayv1.Gateway) {
+		gateway.Spec.Listeners = append(gateway.Spec.Listeners,
+			gatewayv1.Listener{Name: "other", Port: 8081, Protocol: gatewayv1.HTTPProtocolType},
+			gatewayv1.Listener{Name: "open", Port: 8082, Protocol: gatewayv1.HTTPProtocolType})
+	}))
+	policyFilters(t, "limits", "keys", "limits")(gateway.Object)
+	setField(t, gateway.Object, "spec.listeners[1].filters", map[string]any{"requests": []any{
+		map[string]any{"type": "ExtensionRef", "extensionRef": map[string]any{"group": "example.com", "kind": "Policy", "name": "theirs"}},
+		map[string]any{"type": "ExtensionRef", "extensionRef": map[string]any{"group": praxisv1alpha1.Group, "kind": "Proxy", "name": "edge"}},
+		map[string]any{"type": "ExtensionRef", "extensionRef": map[string]any{"group": praxisv1alpha1.Group, "kind": praxisv1alpha1.PolicyKind, "name": "audit"}},
+		map[string]any{"type": "ExternalAuth", "externalAuth": map[string]any{"protocol": "HTTP"}},
+	}})
+
+	if got, want := gatewayPolicyKeys(gateway), []string{"audit", "keys", "limits"}; !slices.Equal(got, want) {
+		t.Errorf("policies = %v, want %v", got, want)
+	}
+	if got := gatewayPolicyKeys(asRaw(t, testGateway())); len(got) != 0 {
+		t.Errorf("policies of a gateway without request filters = %v", got)
+	}
+	// one that cannot be read names none, and is refused when it is reconciled
+	unreadable := asRaw(t, testGateway())
+	setField(t, unreadable.Object, "spec.listeners[0].filters", "on")
+	if got := gatewayPolicyKeys(unreadable); got != nil {
+		t.Errorf("policies of a gateway that cannot be read = %v", got)
+	}
+	if got := gatewayPolicyKeys(testGateway()); got != nil {
+		t.Errorf("policies of a gateway that is not raw = %v", got)
 	}
 }
 

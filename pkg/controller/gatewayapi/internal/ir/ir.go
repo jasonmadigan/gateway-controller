@@ -17,8 +17,25 @@ type Port struct {
 	Number int32
 	// Protocol is shared by every listener on the port.
 	Protocol Protocol
+	// Policies name the Policies, in the Gateway's namespace, that every
+	// request to the port passes in order before it is routed. Every
+	// listener on the port asks for the same ones.
+	Policies []string
 	// Listeners are in Gateway spec order and never empty.
 	Listeners []Listener
+	// Withheld are the listeners of the port that ask for request filters
+	// and are not served, in Gateway spec order.
+	Withheld []Withheld
+}
+
+// Withheld is a listener that is not served although it asks for request
+// filters. Requests for its hostname are answered 404 rather than taken by
+// a less specific listener on the port, which would serve them without the
+// filters.
+type Withheld struct {
+	Name string
+	// Hostname is empty when the listener matches any host.
+	Hostname string
 }
 
 // Protocol is the protocol a port serves.

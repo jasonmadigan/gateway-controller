@@ -10,6 +10,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 )
 
 // the layer watches and reads the gateway api kinds raw, not as its types: a
@@ -48,22 +50,105 @@ func decode[T any, PT interface {
 	client.Object
 }](obj *unstructured.Unstructured) (PT, []string, error) {
 	typed := PT(new(T))
-	err := runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidation(obj.UnstructuredContent(), typed, true)
+	fields, err := convertStrictly(obj.UnstructuredContent(), typed)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read %s %s: %w", obj.GetKind(), client.ObjectKeyFromObject(obj), err)
+	}
+
+	var unknown []string
+	for _, field := range fields {
+		if !under(field, "status") && !under(field, "metadata") {
+			unknown = append(unknown, field)
+		}
+	}
+	return typed, unknown, nil
+}
+
+// convertStrictly reads raw content into a type and returns the fields of
+// the content the type does not know, by path.
+func convertStrictly(content map[string]any, into any) ([]string, error) {
+	err := runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidation(content, into, true)
 	strict, isStrict := runtime.AsStrictDecodingError(err)
 	if err != nil && !isStrict {
-		return nil, nil, fmt.Errorf("read %s %s: %w", obj.GetKind(), client.ObjectKeyFromObject(obj), err)
+		return nil, err
 	}
 
 	var unknown []string
 	if isStrict {
 		for _, found := range strict.Errors() {
-			field := strings.TrimSuffix(strings.TrimPrefix(found.Error(), `unknown field "`), `"`)
-			if !under(field, "status") && !under(field, "metadata") {
-				unknown = append(unknown, field)
-			}
+			unknown = append(unknown, strings.TrimSuffix(strings.TrimPrefix(found.Error(), `unknown field "`), `"`))
 		}
 	}
-	return typed, unknown, nil
+	return unknown, nil
+}
+
+// requestFilters is spec.listeners[].filters as gateway api v1.7.0 defines
+// it, which the layer's gateway type predates: what every request to the
+// listener passes before it is routed.
+type requestFilters struct {
+	Requests []attach.ListenerFilter `json:"requests,omitempty"`
+}
+
+// decodeGateway is decode for a gateway, with its listeners' request filters
+// read as well and returned by listener name. a field of them the layer does
+// not know is listed with the gateway's others, and so are filters it cannot
+// read at all: what guards a listener is acted on in full or the gateway is
+// not acted on.
+func decodeGateway(obj *unstructured.Unstructured) (
+	*gatewayv1.Gateway, map[gatewayv1.SectionName][]attach.ListenerFilter, []string, error,
+) {
+	// a copy, as the object is the cache's
+	content := runtime.DeepCopyJSON(obj.UnstructuredContent())
+	taken := takeRequestFilters(content)
+	gateway, unknown, err := decode[gatewayv1.Gateway](&unstructured.Unstructured{Object: content})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	var filters map[gatewayv1.SectionName][]attach.ListenerFilter
+	for at := range gateway.Spec.Listeners {
+		held, set := taken[at]
+		if !set {
+			continue
+		}
+		path := fmt.Sprintf("spec.listeners[%d].filters", at)
+		var read requestFilters
+		found, isObject := held.(map[string]any)
+		fields, err := convertStrictly(found, &read)
+		if !isObject || err != nil {
+			unknown = append(unknown, path)
+			continue
+		}
+		for _, field := range fields {
+			unknown = append(unknown, path+"."+field)
+		}
+		if filters == nil {
+			filters = map[gatewayv1.SectionName][]attach.ListenerFilter{}
+		}
+		filters[gateway.Spec.Listeners[at].Name] = read.Requests
+	}
+	return gateway, filters, unknown, nil
+}
+
+// takeRequestFilters takes the filters field out of each listener of a raw
+// gateway and returns what it held, by the listener's place. one set to null
+// is not set.
+func takeRequestFilters(content map[string]any) map[int]any {
+	spec, _ := content["spec"].(map[string]any)
+	listeners, _ := spec["listeners"].([]any)
+	taken := map[int]any{}
+	for at := range listeners {
+		listener, isObject := listeners[at].(map[string]any)
+		if !isObject {
+			continue
+		}
+		held, set := listener["filters"]
+		delete(listener, "filters")
+		if set && held != nil {
+			taken[at] = held
+		}
+	}
+	return taken
 }
 
 // under reports whether a field path is the top-level field or within it.

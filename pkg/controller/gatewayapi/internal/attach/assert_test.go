@@ -1,12 +1,14 @@
 package attach
 
 import (
+	"maps"
 	"math/rand/v2"
 	"reflect"
 	"slices"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/diff"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -96,9 +98,13 @@ func accepted(namespace, name string) routeWant {
 // scenario is one Gateway of a cluster and everything Attach must say
 // about it.
 type scenario struct {
-	name      string
-	cluster   *cluster
-	gateway   string
+	name    string
+	cluster *cluster
+	gateway string
+	// filters are the request filters of the Gateway's listeners, by name
+	filters map[gatewayv1.SectionName][]ListenerFilter
+	// problems says why each Policy named cannot be run
+	problems  map[string]string
 	accepted  want
 	listeners []listenerWant
 	routes    []routeWant
@@ -111,6 +117,7 @@ func run(t *testing.T, scenarios []scenario) {
 	for _, current := range scenarios {
 		t.Run(current.name, func(t *testing.T) {
 			in := current.cluster.input(current.gateway)
+			in.ListenerFilters, in.PolicyProblems = current.filters, current.problems
 			out := mustAttach(t, in)
 			requireConditions(t, "Gateway", out.Conditions, in.Gateway.Generation, []want{current.accepted})
 			requireListeners(t, in, out, current.listeners)
@@ -152,6 +159,7 @@ func requireOrderFree(t *testing.T, in *Input, out *Output, reorderings int) {
 		reordered.Services = shuffle(rng, in.Services)
 		reordered.EndpointSlices = shuffle(rng, in.EndpointSlices)
 		reordered.Secrets = shuffle(rng, in.Secrets)
+		reordered.Policies = shuffle(rng, in.Policies)
 		again, err := Attach(&reordered)
 		if err != nil {
 			t.Fatalf("Attach() of reordered input error = %v", err)
@@ -190,6 +198,15 @@ func snapshot(in *Input) []any {
 	}
 	for _, object := range in.Secrets {
 		copies = append(copies, object.DeepCopy())
+	}
+	for _, object := range in.Policies {
+		copies = append(copies, object.DeepCopy())
+	}
+	for _, name := range slices.Sorted(maps.Keys(in.ListenerFilters)) {
+		copies = append(copies, name)
+		for _, filter := range in.ListenerFilters[name] {
+			copies = append(copies, filter.Type, runtime.DeepCopyJSON(filter.ExternalAuth), filter.ExtensionRef.DeepCopy())
+		}
 	}
 	return copies
 }

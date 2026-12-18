@@ -1,18 +1,23 @@
 package gatewayapi
 
 import (
+	"context"
+	"fmt"
 	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
 
 // watchedCluster is what the watch mappings are tested against: two gateways
@@ -98,6 +103,58 @@ func TestGatewaysOfClass(t *testing.T) {
 	r, _ := watchedCluster(t)
 
 	requireRequests(t, "the class", r.gatewaysOfClass(t.Context(), asRaw(t, testClass(ControllerName))), requests("edge", "plain"))
+}
+
+// indexedGateways answers a list of raw gateways by the policy index as the
+// manager's cache would, over gateways whose request filters the fake client
+// cannot store.
+type indexedGateways struct {
+	client.Reader
+	gateways []*unstructured.Unstructured
+}
+
+func (r indexedGateways) List(_ context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	asked := &client.ListOptions{}
+	asked.ApplyOptions(opts)
+	policy, exact := asked.FieldSelector.RequiresExactMatch(indexGatewayPolicies)
+	if !exact {
+		return fmt.Errorf("listed gateways by %v, want the policy index", asked.FieldSelector)
+	}
+	found := list.(*unstructured.UnstructuredList)
+	for _, gateway := range r.gateways {
+		if gateway.GetNamespace() == asked.Namespace && slices.Contains(gatewayPolicyKeys(gateway), policy) {
+			found.Items = append(found.Items, *gateway)
+		}
+	}
+	return nil
+}
+
+func TestGatewaysOfPolicy(t *testing.T) {
+	t.Parallel()
+
+	guarded := func(name, namespace string, policies ...string) *unstructured.Unstructured {
+		gateway := asRaw(t, testGateway(func(gateway *gatewayv1.Gateway) { gateway.Name, gateway.Namespace = name, namespace }))
+		policyFilters(t, policies...)(gateway.Object)
+		return gateway
+	}
+	r := &GatewayReconciler{cache: indexedGateways{gateways: []*unstructured.Unstructured{
+		guarded("edge", testNamespace, "keys", "limits"),
+		guarded("plain", testNamespace, "limits"),
+		guarded("open", testNamespace),
+		// a policy is named from its own namespace alone
+		guarded("theirs", "apps", "keys"),
+	}}}
+	policy := func(name, namespace string) *praxisv1alpha1.Policy {
+		return &praxisv1alpha1.Policy{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	}
+
+	requireRequests(t, "a policy two gateways name", r.gatewaysOfPolicy(t.Context(), policy("limits", testNamespace)),
+		requests("edge", "plain"))
+	requireRequests(t, "a policy one gateway names", r.gatewaysOfPolicy(t.Context(), policy("keys", testNamespace)),
+		requests("edge"))
+	requireRequests(t, "a policy no gateway names", r.gatewaysOfPolicy(t.Context(), policy("audit", testNamespace)), requests())
+	requireRequests(t, "a policy of the name in a namespace without the gateways",
+		r.gatewaysOfPolicy(t.Context(), policy("limits", "backends")), requests())
 }
 
 func TestGatewaysOfGrant(t *testing.T) {

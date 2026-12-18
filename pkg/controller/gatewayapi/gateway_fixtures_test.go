@@ -354,6 +354,7 @@ func workloadClient(t *testing.T, funcs interceptor.Funcs, objects ...client.Obj
 		WithIndex(raw(httpRouteKind), indexRouteStatuses, routeStatusKeys).
 		WithIndex(raw(httpRouteKind), indexRouteBackends, routeBackendKeys).
 		WithIndex(raw(gatewayKind), indexGatewayClass, gatewayClassKeys).
+		WithIndex(raw(gatewayKind), indexGatewayPolicies, gatewayPolicyKeys).
 		WithIndex(&corev1.ConfigMap{}, indexOwnerGateway, ownerGatewayKeys).
 		WithIndex(&corev1.ServiceAccount{}, indexOwnerGateway, ownerGatewayKeys).
 		WithIndex(&appsv1.Deployment{}, indexOwnerGateway, ownerGatewayKeys).

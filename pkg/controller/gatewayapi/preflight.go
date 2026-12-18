@@ -14,6 +14,8 @@ import (
 	"k8s.io/client-go/discovery"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
 
 // a watch that cannot sync stops the whole manager once the wait times out,
@@ -38,6 +40,7 @@ var watchedResources = []schema.GroupResource{
 	{Group: corev1.GroupName, Resource: "namespaces"},
 	{Group: appsv1.GroupName, Resource: "deployments"},
 	{Group: discoveryv1.GroupName, Resource: "endpointslices"},
+	{Group: praxisv1alpha1.Group, Resource: "policies"},
 }
 
 func UnservedResources(ctx context.Context, dc discovery.ServerResourcesInterfaceWithContext) ([]string, error) {

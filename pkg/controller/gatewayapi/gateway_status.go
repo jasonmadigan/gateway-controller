@@ -194,6 +194,10 @@ func leftOutByAttach(attached *attach.Output, listener *gatewayv1.ListenerStatus
 	case !meta.IsStatusConditionTrue(attached.Conditions, string(gatewayv1.GatewayConditionAccepted)):
 		return "The Gateway is not accepted, so the listener is not served"
 	case meta.IsStatusConditionFalse(listener.Conditions, string(gatewayv1.ListenerConditionResolvedRefs)):
+		resolved := meta.FindStatusCondition(listener.Conditions, string(gatewayv1.ListenerConditionResolvedRefs))
+		if resolved.Reason == string(attach.ReasonInvalidListenerFilterRef) {
+			return "A request filter of the listener does not resolve, so it is not served"
+		}
 		return "The listener's certificate does not resolve, so it is not served"
 	}
 	return "The listener is not served"

@@ -65,6 +65,8 @@ type modelFilter struct {
 	// location is a redirect's template
 	location string
 	rewrite  *modelRewrite
+	// policy names the Policy a policy filter runs
+	policy string
 }
 
 // modelRewrite is a path_rewrite filter: exactly one operation
@@ -155,7 +157,10 @@ func decodePipeline(spec *praxisv1alpha1.ProxySpec, listener *praxisv1alpha1.Lis
 }
 
 func decodeFilter(entry *praxisv1alpha1.FilterEntry) (modelFilter, error) {
-	if entry.InlineFilter == nil || entry.InlineFilter.Config == nil || entry.Ref != nil ||
+	if entry.Ref != nil {
+		return decodePolicy(entry)
+	}
+	if entry.InlineFilter == nil || entry.InlineFilter.Config == nil ||
 		len(entry.ResponseConditions) > 0 || entry.FailureMode != nil {
 		return modelFilter{}, fmt.Errorf("not a plain inline filter")
 	}
@@ -204,6 +209,25 @@ func decodeFilter(entry *praxisv1alpha1.FilterEntry) (modelFilter, error) {
 		err = fmt.Errorf("type %q, which the model does not know", filter.kind)
 	}
 	return filter, err
+}
+
+// decodePolicy reads an entry that runs a Policy. praxis refuses a condition
+// on a policy filter, which is a security filter, at
+// filter/src/pipeline/checks.rs, and the publisher resolves the reference in
+// the workload's namespace
+func decodePolicy(entry *praxisv1alpha1.FilterEntry) (modelFilter, error) {
+	ref := entry.Ref
+	switch {
+	case entry.InlineFilter != nil:
+		return modelFilter{}, fmt.Errorf("a reference beside an inline filter")
+	case ref.Group != praxisv1alpha1.Group || ref.Kind != praxisv1alpha1.PolicyKind || ref.Version != "":
+		return modelFilter{}, fmt.Errorf("a reference to %s %s, which the model does not know", ref.Group, ref.Kind)
+	case ref.Namespace != "" || ref.Name == "":
+		return modelFilter{}, fmt.Errorf("a policy outside the workload's namespace, or unnamed")
+	case len(entry.Conditions)+len(entry.ResponseConditions) > 0 || entry.FailureMode != nil:
+		return modelFilter{}, fmt.Errorf("a policy with conditions or a failure mode")
+	}
+	return modelFilter{name: entry.Name, kind: "policy", policy: ref.Name}, nil
 }
 
 // conditionGate returns the tag or the methods a filter is gated on, none
@@ -404,6 +428,9 @@ func run(filters []modelFilter, req request) (exchange, error) {
 			continue
 		}
 		switch filter.kind {
+		case "policy":
+			// what its document decides is not the model's to know: it lets
+			// every request through
 		case "headers":
 			pending.queue(&filter.headers, received)
 			ran.responders = append(ran.responders, filter)

@@ -18,6 +18,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
@@ -96,9 +97,10 @@ func (p programming) condition() metav1.Condition {
 // program compiles what attach decided, publishes it and reports how far it
 // got. whatever stops a new config, the one published before goes on serving,
 // unless no listener is valid and there is nothing left to serve.
-func (r *GatewayReconciler) program(ctx context.Context, gateway *gatewayv1.Gateway, secrets []*corev1.Secret,
+func (r *GatewayReconciler) program(ctx context.Context, gateway *gatewayv1.Gateway, found *gathering,
 	attached *attach.Output,
 ) (programming, error) {
+	secrets := found.Secrets
 	// a certificate from another namespace is served from a copy in the
 	// gateway's, and a listener whose copy's name is taken is left out
 	planned := plannedCopies(gateway, attached.Gateway, secrets)
@@ -133,7 +135,7 @@ func (r *GatewayReconciler) program(ctx context.Context, gateway *gatewayv1.Gate
 		return outcome, nil
 	}
 
-	outcome, err := r.publishCompiled(ctx, gateway, attached, served, compiled)
+	outcome, err := r.publishCompiled(ctx, gateway, found.Policies, attached, served, compiled)
 	outcome.unserved = unservedListeners(attached, compiled)
 	maps.Copy(outcome.unserved, leftOut)
 	if err != nil || outcome.revision == "" {
@@ -148,8 +150,8 @@ func (r *GatewayReconciler) program(ctx context.Context, gateway *gatewayv1.Gate
 }
 
 // publishCompiled publishes what compile made of the gateway.
-func (r *GatewayReconciler) publishCompiled(ctx context.Context, gateway *gatewayv1.Gateway, attached *attach.Output,
-	served *ir.Gateway, compiled *compile.Output,
+func (r *GatewayReconciler) publishCompiled(ctx context.Context, gateway *gatewayv1.Gateway,
+	policies []*praxisv1alpha1.Policy, attached *attach.Output, served *ir.Gateway, compiled *compile.Output,
 ) (programming, error) {
 	if compiled.Spec == nil {
 		// a workload left in place would go on serving listeners that are
@@ -173,7 +175,7 @@ func (r *GatewayReconciler) publishCompiled(ctx context.Context, gateway *gatewa
 	if len(unsupported) > 0 {
 		return invalid(strings.Join(unsupported, "; ")), nil
 	}
-	outcome, err := r.publish(ctx, gateway, workload)
+	outcome, err := r.publish(ctx, gateway, workload, policies)
 	if err == nil && certificatesReadAtStartup(workload) {
 		outcome.retry = sooner(outcome.retry, rotationPoll)
 	}
@@ -183,13 +185,16 @@ func (r *GatewayReconciler) publishCompiled(ctx context.Context, gateway *gatewa
 // publish takes the workload through the publisher's steps, in its order, and
 // reports the one that stopped it. the gateway is programmed only when the
 // config is written and the workload is ready on its current startup
-// settings; the caller adds the address.
-func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gateway, workload *praxis.Workload) (programming, error) {
+// settings; the caller adds the address. the publisher renders the policies
+// given, which are those attach decided on.
+func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gateway, workload *praxis.Workload,
+	policies []*praxisv1alpha1.Policy,
+) (programming, error) {
 	if problems := workload.Validate(); len(problems) > 0 {
 		return invalid(strings.Join(problems, "; ")), nil
 	}
 
-	publisher := r.publisher()
+	publisher := r.publisherOf(policies)
 	rendered, renderErr, err := publisher.Render(ctx, workload)
 	if err != nil {
 		return programming{}, err
@@ -198,8 +203,9 @@ func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gate
 		return invalid(renderErr.Error()), nil
 	}
 
-	// attach resolved the certificates a moment ago, so one missing here went
-	// since, and the next pass reports it on its listener
+	// attach resolved the certificates a moment ago, and gather asked after
+	// what the policies read, so one missing here went since, and the next
+	// pass reports it on its listener
 	if unresolved := publisher.ResolveReferences(ctx, workload, rendered); len(unresolved) > 0 {
 		outcome := pending(strings.Join(unresolved, "; "))
 		outcome.retry = certificatePoll

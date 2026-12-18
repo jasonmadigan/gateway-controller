@@ -163,6 +163,12 @@ func (c *structureCheck) pipeline(listener string, filters []modelFilter) {
 			c.fail("%s: filter %q is gated on tag %q before a load balancer declares it", listener, filter.name, filter.tag)
 		}
 		switch filter.kind {
+		case "policy":
+			// a policy is for every request to the listener, so nothing may
+			// run ahead of one but another
+			if at > 0 && filters[at-1].kind != "policy" {
+				c.fail("%s: policy %q runs after %q", listener, filter.name, filters[at-1].name)
+			}
 		case "headers":
 			if filter.tag == "" && routers > 0 {
 				c.fail("%s: unconditional headers filter %q after the router", listener, filter.name)
@@ -191,9 +197,20 @@ func (c *structureCheck) pipeline(listener string, filters []modelFilter) {
 			}
 		}
 	}
-	if alone := len(filters) == 1 && filters[0].kind == "static_response"; !alone && (routers != 1 || balancers != 1) {
+	// what runs once the policies have let a request through
+	served := filters[len(policiesOf(filters)):]
+	if alone := len(served) == 1 && served[0].kind == "static_response"; !alone && (routers != 1 || balancers != 1) {
 		c.fail("%s: %d routers and %d load balancers", listener, routers, balancers)
 	}
+}
+
+// policiesOf returns the policies a pipeline starts with
+func policiesOf(filters []modelFilter) []modelFilter {
+	end := slices.IndexFunc(filters, func(filter modelFilter) bool { return filter.kind != "policy" })
+	if end < 0 {
+		end = len(filters)
+	}
+	return filters[:end]
 }
 
 // headers checks what the headers filter refuses at load: a name that is
@@ -299,6 +316,10 @@ func (c *structureCheck) balancer(listener string, clusters []modelCluster, rout
 func (c *structureCheck) reservedKeys(spec *praxisv1alpha1.ProxySpec) {
 	for _, chain := range spec.FilterChains {
 		for _, entry := range chain.Filters {
+			// a policy has no inline config, and decodePipeline has read it
+			if entry.InlineFilter == nil || entry.InlineFilter.Config == nil {
+				continue
+			}
 			var settings map[string]any
 			if err := json.Unmarshal(entry.InlineFilter.Config.Raw, &settings); err != nil {
 				c.fail("filter %q: %v", entry.Name, err)

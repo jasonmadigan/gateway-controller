@@ -239,8 +239,17 @@ func randomGateway(rng *rand.Rand) *ir.Gateway {
 	gw := &ir.Gateway{}
 	for _, number := range []int32{80, 8080}[:1+rng.IntN(2)] {
 		port := ir.Port{Number: number, Protocol: ir.ProtocolHTTP}
-		for at, hostname := range randomSubset(rng, poolListenerHostnames, 1+rng.IntN(3)) {
+		hostnames := randomSubset(rng, poolListenerHostnames, 1+rng.IntN(3))
+		// one port in three with listeners to spare withholds its last
+		served := len(hostnames)
+		if served > 1 && rng.IntN(3) == 0 {
+			served--
+		}
+		for at, hostname := range hostnames[:served] {
 			port.Listeners = append(port.Listeners, ir.Listener{Name: fmt.Sprintf("listener-%d-%d", number, at), Hostname: hostname})
+		}
+		for at, hostname := range hostnames[served:] {
+			port.Withheld = append(port.Withheld, ir.Withheld{Name: fmt.Sprintf("withheld-%d-%d", number, at), Hostname: hostname})
 		}
 		gw.Ports = append(gw.Ports, port)
 	}

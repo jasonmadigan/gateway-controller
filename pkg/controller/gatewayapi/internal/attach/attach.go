@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 )
 
@@ -31,6 +32,9 @@ type world struct {
 	services       map[types.NamespacedName]*corev1.Service
 	endpointSlices map[types.NamespacedName][]*discoveryv1.EndpointSlice
 	secrets        map[types.NamespacedName]*corev1.Secret
+	filters        map[gatewayv1.SectionName][]ListenerFilter
+	policies       map[types.NamespacedName]*praxisv1alpha1.Policy
+	policyProblems map[string]string
 }
 
 // Attach decides what the Gateway serves and what it and its routes report.
@@ -87,6 +91,8 @@ func index(in *Input) (*world, error) {
 		gateway:        in.Gateway,
 		grants:         in.ReferenceGrants,
 		endpointSlices: map[types.NamespacedName][]*discoveryv1.EndpointSlice{},
+		filters:        in.ListenerFilters,
+		policyProblems: in.PolicyProblems,
 	}
 	var err error
 	if _, err = byName("HTTPRoute", in.Routes); err != nil {
@@ -99,6 +105,9 @@ func index(in *Input) (*world, error) {
 		return nil, err
 	}
 	if indexed.secrets, err = byName("Secret", in.Secrets); err != nil {
+		return nil, err
+	}
+	if indexed.policies, err = byName("Policy", in.Policies); err != nil {
 		return nil, err
 	}
 	if slices.Contains(in.ReferenceGrants, nil) {
@@ -156,7 +165,10 @@ func serve(listeners []*listenerState, routes []*routeState) *ir.Gateway {
 		at := slices.IndexFunc(gateway.Ports, func(port ir.Port) bool { return port.Number == listener.spec.Port })
 		if at < 0 {
 			at = len(gateway.Ports)
-			gateway.Ports = append(gateway.Ports, ir.Port{Number: listener.spec.Port, Protocol: listener.protocol})
+			// the same for every listener served on the port
+			gateway.Ports = append(gateway.Ports, ir.Port{
+				Number: listener.spec.Port, Protocol: listener.protocol, Policies: listener.policies,
+			})
 		}
 
 		served := ir.Listener{
@@ -170,6 +182,16 @@ func serve(listeners []*listenerState, routes []*routeState) *ir.Gateway {
 			}
 		}
 		gateway.Ports[at].Listeners = append(gateway.Ports[at].Listeners, served)
+	}
+	// a listener left out although it asks for request filters keeps its
+	// hostname on a port others serve: what it would have guarded is not
+	// handed to one of them
+	for _, listener := range listeners {
+		at := slices.IndexFunc(gateway.Ports, func(port ir.Port) bool { return port.Number == listener.spec.Port })
+		if at >= 0 && listener.guards && !listener.serving() {
+			gateway.Ports[at].Withheld = append(gateway.Ports[at].Withheld,
+				ir.Withheld{Name: string(listener.spec.Name), Hostname: listener.hostname})
+		}
 	}
 
 	slices.SortFunc(gateway.Ports, func(left, right ir.Port) int { return cmp.Compare(left.Number, right.Number) })

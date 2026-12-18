@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -27,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,15 +37,17 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/yaml"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
 )
 
 // each case under testdata/golden holds a cluster, in input.yaml, and what
 // the test gateway is reconciled to there: the praxis configuration it
-// publishes, in config.yaml, and the status it settles with, in status.yaml.
-// a change to the translator then reads in review as a diff of them. to
-// accept one, rewrite them and review the diff:
+// publishes, in config.yaml, the policy documents it publishes beside that,
+// in policies.yaml, and the status it settles with, in status.yaml. a change
+// to the translator then reads in review as a diff of them. to accept one,
+// rewrite them and review the diff:
 //
 //	UPDATE_GOLDEN=1 go test ./pkg/controller/gatewayapi/ -run '^TestGolden'
 func TestGolden(t *testing.T) {
@@ -66,12 +70,21 @@ func TestGolden(t *testing.T) {
 			root := openCase(t, dir)
 			loaded := loadCase(t, root)
 			var writes sent
-			c := workloadClient(t, writes.funcs(), append(loaded.objects, kubernetesService())...)
+			funcs := writes.funcs()
+			if len(loaded.filters) > 0 {
+				// the fake client keeps the gateway typed, without them
+				newer := servedNewer(gatewayKind, testGatewayKey, loaded.putBackFilters)
+				funcs.Get, funcs.List = newer.Get, newer.List
+			}
+			c := workloadClient(t, funcs, append(loaded.objects, kubernetesService())...)
 			settle(t, c, &writes)
 
 			produced := map[string]string{goldenStatus: statusYAML(t, c, loaded.routes)}
 			if config, found := publishedConfig(t, c); found {
 				produced[goldenConfig] = config
+			}
+			if policies, found := publishedPolicies(t, c); found {
+				produced[goldenPolicies] = policies
 			}
 			for _, name := range slices.Sorted(maps.Keys(produced)) {
 				if leaked(produced[name], loaded.keys) {
@@ -84,11 +97,12 @@ func TestGolden(t *testing.T) {
 }
 
 const (
-	goldenDir    = "testdata/golden"
-	goldenInput  = "input.yaml"
-	goldenConfig = "config.yaml"
-	goldenStatus = "status.yaml"
-	goldenUpdate = "UPDATE_GOLDEN=1 go test ./pkg/controller/gatewayapi/ -run '^TestGolden'"
+	goldenDir      = "testdata/golden"
+	goldenInput    = "input.yaml"
+	goldenConfig   = "config.yaml"
+	goldenPolicies = "policies.yaml"
+	goldenStatus   = "status.yaml"
+	goldenUpdate   = "UPDATE_GOLDEN=1 go test ./pkg/controller/gatewayapi/ -run '^TestGolden'"
 
 	// stands in a secret's stringData for each half of a key pair the test
 	// generates, so that no key is checked in
@@ -111,6 +125,7 @@ var caseKinds = []schema.GroupVersionKind{
 	corev1.SchemeGroupVersion.WithKind(kindService),
 	corev1.SchemeGroupVersion.WithKind(kindSecret),
 	discoveryv1.SchemeGroupVersion.WithKind("EndpointSlice"),
+	praxisv1alpha1.SchemeGroupVersion.WithKind(praxisv1alpha1.PolicyKind),
 }
 
 // kubernetesService is the service every cluster has, here an ipv4-primary
@@ -162,10 +177,26 @@ type goldenCase struct {
 	routes []types.NamespacedName
 	// generated for the case's secrets, which no golden file may hold
 	keys [][]byte
+	// the request filters of the gateway's listeners, by the listener's
+	// place, which the gateway type cannot hold
+	filters map[int]any
+}
+
+// putBackFilters gives a raw gateway the request filters the case's input
+// has, as an apiserver with the crd that defines them would serve it.
+func (c goldenCase) putBackFilters(obj map[string]any) {
+	spec, _ := obj["spec"].(map[string]any)
+	listeners, _ := spec["listeners"].([]any)
+	for at, filters := range c.filters {
+		if listener, isObject := listeners[at].(map[string]any); isObject {
+			listener["filters"] = runtime.DeepCopyJSONValue(filters)
+		}
+	}
 }
 
 // loadCase reads a case's input strictly: a field or a kind the types do not
-// know fails the case rather than going unread.
+// know fails the case rather than going unread. the one field read apart is
+// a gateway listener's filters, which the layer reads raw as well.
 func loadCase(t *testing.T, root *os.Root) goldenCase {
 	t.Helper()
 
@@ -193,6 +224,9 @@ func loadCase(t *testing.T, root *os.Root) goldenCase {
 		// a document of nothing but comments puts nothing in the cluster
 		if bytes.Equal(content, []byte("null")) {
 			continue
+		}
+		if content, err = loaded.takeFilters(content); err != nil {
+			t.Fatalf("%s: %v", path, err)
 		}
 		decoded, kind, err := decoder.Decode(content, nil, nil)
 		if err != nil {
@@ -224,6 +258,24 @@ func loadCase(t *testing.T, root *os.Root) goldenCase {
 		t.Fatalf("%s: %d gateways, want one", path, gateways)
 	}
 	return loaded
+}
+
+// takeFilters takes the listeners' filters out of a gateway's document and
+// keeps them for the case, leaving any other document as it is.
+func (c *goldenCase) takeFilters(document []byte) ([]byte, error) {
+	var content map[string]any
+	if err := json.Unmarshal(document, &content); err != nil {
+		return nil, err
+	}
+	if content["kind"] != kindGateway {
+		return document, nil
+	}
+	taken := takeRequestFilters(content)
+	if len(taken) == 0 {
+		return document, nil
+	}
+	c.filters = taken
+	return json.Marshal(content)
 }
 
 // requireStoredMetadata fails a gateway or route that lacks what the
@@ -305,6 +357,15 @@ func leaked(content string, keys [][]byte) bool {
 	return false
 }
 
+// realTranslator is the translator setup.go wires in.
+func realTranslator() translator {
+	return translator{
+		Attach:       attach.Attach,
+		MarkUnserved: (*attach.Output).MarkUnserved,
+		Compile:      compile.Compile,
+	}
+}
+
 // settle reconciles the test gateway, with the translator setup.go wires in,
 // until a pass writes nothing. before each pass after the first it does what
 // the cluster would with what was published: the deployment rolls out and
@@ -314,11 +375,7 @@ func settle(t *testing.T, c client.Client, writes *sent) {
 	t.Helper()
 
 	r := gatewayReconciler(t, c, &translation{})
-	r.translator = translator{
-		Attach:       attach.Attach,
-		MarkUnserved: (*attach.Output).MarkUnserved,
-		Compile:      compile.Compile,
-	}
+	r.translator = realTranslator()
 	exists := func(obj client.Object) bool {
 		found, err := get(t.Context(), c, testWorkloadKey, obj)
 		if err != nil {
@@ -367,6 +424,40 @@ func publishedConfig(t *testing.T, c client.Client) (config string, found bool) 
 			slices.Sorted(maps.Keys(configMap.Data)), publishedConfigKey)
 	}
 	return config, true
+}
+
+// publishedPolicies returns the policy documents the published deployment
+// mounts, as their configmap holds them: each under the name of its file.
+// found is false when the deployment mounts none.
+func publishedPolicies(t *testing.T, c client.Client) (documents string, found bool) {
+	t.Helper()
+
+	var deploy appsv1.Deployment
+	if exists, err := get(t.Context(), c, testWorkloadKey, &deploy); err != nil {
+		t.Fatal(err)
+	} else if !exists {
+		return "", false
+	}
+	for _, volume := range deploy.Spec.Template.Spec.Volumes {
+		if volume.ConfigMap == nil || !strings.HasPrefix(volume.ConfigMap.Name, testWorkload+"-policies-") {
+			continue
+		}
+		configMap := stored(t, c, &corev1.ConfigMap{},
+			types.NamespacedName{Namespace: testNamespace, Name: volume.ConfigMap.Name})
+		if len(configMap.Data) == 0 || len(configMap.BinaryData) > 0 {
+			t.Fatalf("configmap %s holds no policy document, or binary data", configMap.Name)
+		}
+		var out strings.Builder
+		for _, name := range slices.Sorted(maps.Keys(configMap.Data)) {
+			out.WriteString("# " + name + "\n" + configMap.Data[name])
+			if !strings.HasSuffix(configMap.Data[name], "\n") {
+				out.WriteString("\n")
+			}
+			out.WriteString("---\n")
+		}
+		return out.String(), true
+	}
+	return "", false
 }
 
 // statusView is what status.yaml shows of the gateway's status and its
@@ -509,12 +600,12 @@ func checkGolden(t *testing.T, root *os.Root, produced map[string]string, update
 		case entry.IsDir():
 			t.Errorf("%s is a directory, which a case does not have", path)
 		case entry.Name() == goldenInput || read:
-		case entry.Name() == goldenConfig && update:
+		case (entry.Name() == goldenConfig || entry.Name() == goldenPolicies) && update:
 			if err := root.Remove(entry.Name()); err != nil {
 				t.Errorf("remove %s: %v", path, err)
 			}
-		case entry.Name() == goldenConfig:
-			t.Errorf("%s is there, but the case publishes no config; to remove it, run %s", path, goldenUpdate)
+		case entry.Name() == goldenConfig || entry.Name() == goldenPolicies:
+			t.Errorf("%s is there, but the case publishes none; to remove it, run %s", path, goldenUpdate)
 		default:
 			t.Errorf("%s is not a file the test reads", path)
 		}

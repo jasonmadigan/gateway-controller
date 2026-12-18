@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 )
 
@@ -48,6 +49,7 @@ type cluster struct {
 	services       []*corev1.Service
 	endpointSlices []*discoveryv1.EndpointSlice
 	secrets        []*corev1.Secret
+	policies       []*praxisv1alpha1.Policy
 }
 
 // add creates objects, or replaces those of the same kind and name. Routes
@@ -76,6 +78,8 @@ func (c *cluster) add(objects ...any) *cluster {
 			c.endpointSlices = replace(c.endpointSlices, typed)
 		case *corev1.Secret:
 			c.secrets = replace(c.secrets, typed)
+		case *praxisv1alpha1.Policy:
+			c.policies = replace(c.policies, typed)
 		default:
 			panic(fmt.Sprintf("cluster cannot hold a %T", object))
 		}
@@ -110,6 +114,7 @@ func (c *cluster) input(name string) *Input {
 		Services:        c.services,
 		EndpointSlices:  c.endpointSlices,
 		Secrets:         c.secrets,
+		Policies:        c.policies,
 	}
 	for _, gateway := range c.gateways {
 		if gateway.Name == name {

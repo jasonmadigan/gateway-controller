@@ -9,6 +9,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 )
 
@@ -29,6 +30,25 @@ type Input struct {
 	Services       []*corev1.Service
 	EndpointSlices []*discoveryv1.EndpointSlice
 	Secrets        []*corev1.Secret
+	// ListenerFilters are the request filters of the Gateway's listeners, by
+	// listener name. Gateway API v1.7.0 defines the field and the Gateway
+	// type here predates it, so the caller reads it.
+	ListenerFilters map[gatewayv1.SectionName][]ListenerFilter
+	// Policies are the Policies in the Gateway's namespace that exist.
+	Policies []*praxisv1alpha1.Policy
+	// PolicyProblems says, by name, why a Policy that exists cannot be run
+	// for the Gateway: its document does not render, or a file it reads is
+	// not there. A Policy without an entry can be.
+	PolicyProblems map[string]string
+}
+
+// ListenerFilter is one request filter of a listener: every request the
+// listener takes passes it before it is routed.
+type ListenerFilter struct {
+	Type string `json:"type"`
+	// ExternalAuth is kept unread: no listener with one is served.
+	ExternalAuth map[string]any                  `json:"externalAuth,omitempty"`
+	ExtensionRef *gatewayv1.LocalObjectReference `json:"extensionRef,omitempty"`
 }
 
 // Output is what to serve and what to report.

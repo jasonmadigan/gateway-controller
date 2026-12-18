@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 )
 
@@ -31,12 +32,15 @@ type gathering struct {
 }
 
 // gather reads what attaching a gateway's routes takes: the routes that name
-// it and what they and its listeners refer to. a referent that does not
-// exist is left out, which is how attach learns it is missing, and so is a
-// route or grant with a field the controller does not know. everything is in
-// a fixed order, so the same cluster gives attach the same input.
-func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gateway) (*gathering, error) {
-	input := &attach.Input{ControllerName: ControllerName, Gateway: gateway}
+// it and what they and its listeners refer to, the policies its listeners'
+// request filters name among it. a referent that does not exist is left out,
+// which is how attach learns it is missing, and so is a route or grant with a
+// field the controller does not know. everything is in a fixed order, so the
+// same cluster gives attach the same input.
+func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gateway,
+	filters map[gatewayv1.SectionName][]attach.ListenerFilter,
+) (*gathering, error) {
+	input := &attach.Input{ControllerName: ControllerName, Gateway: gateway, ListenerFilters: filters}
 	found := &gathering{Input: input}
 
 	key := client.ObjectKeyFromObject(gateway)
@@ -132,6 +136,21 @@ func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gatew
 		if found {
 			input.Secrets = append(input.Secrets, &secret)
 		}
+	}
+
+	for _, name := range filterPolicies(filters) {
+		var policy praxisv1alpha1.Policy
+		found, err := get(ctx, r.cache, types.NamespacedName{Namespace: gateway.Namespace, Name: name}, &policy)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			input.Policies = append(input.Policies, &policy)
+		}
+	}
+	var err error
+	if input.PolicyProblems, err = r.policyProblems(ctx, gateway, input.Policies); err != nil {
+		return nil, err
 	}
 
 	return found, nil

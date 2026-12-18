@@ -1,19 +1,22 @@
 package gatewayapi
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 )
 
-// listenerFilters is a field of Gateway API v1.7.0 that the layer's types do
-// not know: an auth server every request on the listener has to pass.
+// listenerFilters is a request filter of Gateway API v1.7.0 that the layer
+// does not run: an auth server every request on the listener has to pass.
 func listenerFilters(t *testing.T) func(obj map[string]any) {
 	return func(obj map[string]any) {
 		setField(t, obj, "spec.listeners[0].filters", map[string]any{"requests": []any{map[string]any{
@@ -24,6 +27,157 @@ func listenerFilters(t *testing.T) func(obj map[string]any) {
 			},
 		}}})
 	}
+}
+
+// policyFilters has every request to the gateway's first listener pass the
+// named policies, as gateway api v1.7.0 writes it.
+func policyFilters(t *testing.T, names ...string) func(obj map[string]any) {
+	return func(obj map[string]any) {
+		requests := make([]any, 0, len(names))
+		for _, name := range names {
+			requests = append(requests, map[string]any{
+				"type":         "ExtensionRef",
+				"extensionRef": map[string]any{"group": praxisv1alpha1.Group, "kind": praxisv1alpha1.PolicyKind, "name": name},
+			})
+		}
+		setField(t, obj, "spec.listeners[0].filters", map[string]any{"requests": requests})
+	}
+}
+
+// connectionFilters is a field no gateway api has yet, which the one that
+// defines request filters says may come: what every connection to the
+// listener has to pass.
+func connectionFilters(t *testing.T) func(obj map[string]any) {
+	return func(obj map[string]any) {
+		setField(t, obj, "spec.listeners[0].filters", map[string]any{"connection": []any{map[string]any{
+			"type":         "ExtensionRef",
+			"extensionRef": map[string]any{"group": praxisv1alpha1.Group, "kind": praxisv1alpha1.PolicyKind, "name": "keys"},
+		}}})
+	}
+}
+
+func TestDecodeGateway(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reads the listeners' request filters, by listener name", func(t *testing.T) {
+		t.Parallel()
+
+		obj := asRaw(t, testGateway())
+		policyFilters(t, "keys", "limits")(obj.Object)
+		before := obj.DeepCopy()
+
+		gateway, filters, unknown, err := decodeGateway(obj)
+		if err != nil || len(unknown) != 0 {
+			t.Fatalf("decodeGateway() = %v, %v, want nothing unknown", unknown, err)
+		}
+		if len(gateway.Spec.Listeners) != 1 || gateway.Spec.Listeners[0].Name != "http" {
+			t.Errorf("listeners = %+v, want the test gateway's", gateway.Spec.Listeners)
+		}
+		names := make([]string, 0, len(filters["http"]))
+		for _, filter := range filters["http"] {
+			if filter.Type != "ExtensionRef" || filter.ExtensionRef == nil || filter.ExternalAuth != nil ||
+				filter.ExtensionRef.Group != praxisv1alpha1.Group || filter.ExtensionRef.Kind != praxisv1alpha1.PolicyKind {
+				t.Fatalf("filter %+v, want a reference to a Policy", filter)
+			}
+			names = append(names, string(filter.ExtensionRef.Name))
+		}
+		if want := []string{"keys", "limits"}; len(filters) != 1 || !slices.Equal(names, want) {
+			t.Errorf("filters = %v, want %v on listener http alone", filters, want)
+		}
+		// the object is the cache's
+		if !reflect.DeepEqual(before.Object, obj.Object) {
+			t.Error("decodeGateway() changed the object it read")
+		}
+	})
+
+	t.Run("a gateway without them has none", func(t *testing.T) {
+		t.Parallel()
+
+		for name, extend := range map[string]func(obj map[string]any){
+			"unset": func(map[string]any) {},
+			"null":  func(obj map[string]any) { setField(t, obj, "spec.listeners[0].filters", nil) },
+		} {
+			obj := asRaw(t, testGateway())
+			extend(obj.Object)
+			if _, filters, unknown, err := decodeGateway(obj); err != nil || len(unknown) != 0 || len(filters) != 0 {
+				t.Errorf("%s: decodeGateway() = %v, %v, %v, want no filters and nothing unknown", name, filters, unknown, err)
+			}
+		}
+	})
+
+	t.Run("an empty list is a listener that asks for none", func(t *testing.T) {
+		t.Parallel()
+
+		obj := asRaw(t, testGateway())
+		policyFilters(t)(obj.Object)
+		_, filters, unknown, err := decodeGateway(obj)
+		if err != nil || len(unknown) != 0 {
+			t.Fatalf("decodeGateway() = %v, %v, want nothing unknown", unknown, err)
+		}
+		if held, set := filters["http"]; !set || len(held) != 0 {
+			t.Errorf("filters = %v, want listener http with none", filters)
+		}
+	})
+
+}
+
+func TestDecodeGatewayUnknownFilters(t *testing.T) {
+	t.Parallel()
+
+	t.Run("lists what it does not know of them with the gateway's other fields", func(t *testing.T) {
+		t.Parallel()
+
+		obj := asRaw(t, testGateway())
+		policyFilters(t, "keys")(obj.Object)
+		setField(t, obj.Object, "spec.extension", "on")
+		setField(t, obj.Object, "spec.listeners[0].filters.connection", []any{})
+		setField(t, obj.Object, "spec.listeners[0].filters.requests[0].extensionRef.namespace", "elsewhere")
+
+		_, _, unknown, err := decodeGateway(obj)
+		if err != nil {
+			t.Fatalf("decodeGateway() error = %v", err)
+		}
+		want := []string{
+			"spec.extension",
+			"spec.listeners[0].filters.connection",
+			"spec.listeners[0].filters.requests[0].extensionRef.namespace",
+		}
+		slices.Sort(unknown)
+		if !slices.Equal(unknown, want) {
+			t.Errorf("unknown = %v, want %v", unknown, want)
+		}
+	})
+
+	t.Run("does not read what an ExternalAuth filter holds", func(t *testing.T) {
+		t.Parallel()
+
+		obj := asRaw(t, testGateway())
+		listenerFilters(t)(obj.Object)
+		setField(t, obj.Object, "spec.listeners[0].filters.requests[0].externalAuth.later", "on")
+
+		_, filters, unknown, err := decodeGateway(obj)
+		if err != nil || len(unknown) != 0 {
+			t.Fatalf("decodeGateway() = %v, %v, want nothing unknown", unknown, err)
+		}
+		if held := filters["http"]; len(held) != 1 || held[0].Type != "ExternalAuth" || held[0].ExtensionRef != nil {
+			t.Errorf("filters = %+v, want one ExternalAuth filter", held)
+		}
+	})
+
+	// the gateway is then refused, which a read that failed would not do
+	t.Run("lists filters its type cannot hold as a field it does not know", func(t *testing.T) {
+		t.Parallel()
+
+		for _, value := range []any{"on", []any{"keys"}, map[string]any{"requests": "keys"}} {
+			obj := asRaw(t, testGateway())
+			setField(t, obj.Object, "spec.listeners[0].filters", value)
+			_, filters, unknown, err := decodeGateway(obj)
+			if err != nil || len(filters) != 0 || !slices.Equal(unknown, []string{"spec.listeners[0].filters"}) {
+				t.Errorf("decodeGateway() of filters %v = %v, %v, %v, want the field unknown and no filters",
+					value, filters, unknown, err)
+			}
+		}
+	})
 }
 
 func TestDecode(t *testing.T) {
@@ -125,7 +279,7 @@ func TestReconcileRefusesAGatewayWithFieldsItDoesNotKnow(t *testing.T) {
 	newer := false
 	c := workloadClient(t, servedNewer(gatewayKind, testGatewayKey, func(obj map[string]any) {
 		if newer {
-			listenerFilters(t)(obj)
+			connectionFilters(t)(obj)
 		}
 	}), testGateway(), testRoute(testRouteName, parentRef("edge")))
 	tr := &translation{}
@@ -150,7 +304,7 @@ func TestReconcileRefusesAGatewayWithFieldsItDoesNotKnow(t *testing.T) {
 	gateway := storedGateway(t, c)
 	accepted := requireCondition(t, gateway.Status.Conditions, string(gatewayv1.GatewayConditionAccepted),
 		metav1.ConditionFalse, string(gatewayv1.GatewayReasonInvalid), 1)
-	if want := "spec.listeners[0].filters is a field the controller does not understand, " +
+	if want := "spec.listeners[0].filters.connection is a field the controller does not understand, " +
 		"so it does not act on this Gateway"; accepted.Message != want {
 		t.Errorf("message = %q, want %q", accepted.Message, want)
 	}
@@ -280,5 +434,53 @@ func TestReconcileGrantsNothingByAGrantWithFieldsItDoesNotKnow(t *testing.T) {
 	}
 	if !slices.Equal(names, []string{"plain"}) {
 		t.Errorf("grants attach was given = %v, want only plain", names)
+	}
+}
+
+// the request filters come off the raw gateway, and of the policies they
+// name attach is given those beside the gateway that exist
+func TestReconcileReadsRequestFiltersAndTheirPolicies(t *testing.T) {
+	t.Parallel()
+
+	policy := func(namespace, name string) *praxisv1alpha1.Policy {
+		return &praxisv1alpha1.Policy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			Spec:       praxisv1alpha1.PolicySpec{Document: "version: \"1\"\n"},
+		}
+	}
+	c := workloadClient(t, servedNewer(gatewayKind, testGatewayKey, policyFilters(t, "limits", "keys", "gone")),
+		testGateway(), testRoute(testRouteName, parentRef("edge")),
+		policy(testNamespace, "keys"), policy(testNamespace, "limits"), policy(testNamespace, "unnamed"),
+		policy("apps", "gone"))
+	tr := &translation{}
+	mustReconcileGateway(t, c, tr)
+
+	asked := make([]string, 0, len(tr.input.ListenerFilters["http"]))
+	for _, filter := range tr.input.ListenerFilters["http"] {
+		asked = append(asked, string(filter.ExtensionRef.Name))
+	}
+	if want := []string{"limits", "keys", "gone"}; len(tr.input.ListenerFilters) != 1 || !slices.Equal(asked, want) {
+		t.Errorf("request filters = %v, want %v on listener http", tr.input.ListenerFilters, want)
+	}
+	found := make([]string, 0, len(tr.input.Policies))
+	for _, given := range tr.input.Policies {
+		found = append(found, given.Namespace+"/"+given.Name)
+	}
+	if want := []string{testNamespace + "/keys", testNamespace + "/limits"}; !slices.Equal(found, want) {
+		t.Errorf("policies = %v, want %v", found, want)
+	}
+}
+
+// a gateway that asks for no request filters is read as before
+func TestReconcileReadsNoPoliciesWithoutRequestFilters(t *testing.T) {
+	t.Parallel()
+
+	c := workloadClient(t, interceptor.Funcs{}, testGateway(), testRoute(testRouteName, parentRef("edge")),
+		&praxisv1alpha1.Policy{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "keys"}})
+	tr := &translation{}
+	mustReconcileGateway(t, c, tr)
+
+	if len(tr.input.ListenerFilters) != 0 || len(tr.input.Policies) != 0 {
+		t.Errorf("request filters %v and policies %v, want none", tr.input.ListenerFilters, tr.input.Policies)
 	}
 }

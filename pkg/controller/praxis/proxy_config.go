@@ -594,10 +594,13 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, proxy *Workloa
 	return rendered, nil
 }
 
-// marshalConfig renders the config as YAML.
+// marshalConfig renders the config as YAML the Praxis alias scan accepts.
 func marshalConfig(cfg nativeConfig) ([]byte, error) {
 	out, err := yaml.Marshal(cfg)
 	if err != nil {
+		return nil, fmt.Errorf("marshal config: %w", err)
+	}
+	if out, err = aliasScanSafe(out, cfg); err != nil {
 		return nil, fmt.Errorf("marshal config: %w", err)
 	}
 	return out, nil

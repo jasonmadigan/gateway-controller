@@ -52,7 +52,15 @@ func testConfigKey(t *testing.T) types.NamespacedName {
 
 	c := workloadClient(t, interceptor.Funcs{}, testGateway())
 	mustReconcileGateway(t, c, &translation{})
-	for _, volume := range stored(t, c, &appsv1.Deployment{}, testWorkloadKey).Spec.Template.Spec.Volumes {
+	return mountedConfigKey(t, stored(t, c, &appsv1.Deployment{}, testWorkloadKey))
+}
+
+// mountedConfigKey is the config configmap the test gateway's published
+// deployment mounts.
+func mountedConfigKey(t *testing.T, deploy *appsv1.Deployment) types.NamespacedName {
+	t.Helper()
+
+	for _, volume := range deploy.Spec.Template.Spec.Volumes {
 		if volume.ConfigMap != nil && strings.HasPrefix(volume.ConfigMap.Name, testWorkload+"-config-") {
 			return types.NamespacedName{Namespace: testNamespace, Name: volume.ConfigMap.Name}
 		}

@@ -20,7 +20,10 @@ and both earn e2e scenarios of their own.
 A third, opt-in layer implements Gateway API (`gateway.networking.k8s.io`). Its
 CRDs are upstream's. The integration suite installs the standard channel from
 the `sigs.k8s.io/gateway-api` module at the version in `go.mod`, which it
-locates with `go list -m`, so the module has to be in the module cache.
+locates with `go list -m`, so the module has to be in the module cache. That
+version's Gateway has no listener request filters, so the test of them starts
+a control plane of its own with the Gateway CRD of v1.7.0's experimental
+channel, kept under `integration/testdata`.
 Upstream owns the schema, so these resources get controller tests and no
 `_crd_test.go`. The suite runs the Gateway controller as it ships, translator
 included, against Services and EndpointSlices the specs write by hand, since

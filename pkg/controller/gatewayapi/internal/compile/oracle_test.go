@@ -318,3 +318,39 @@ func oracleForward(rule *ir.Rule, matched ir.PathMatch, req request) (string, ma
 	}
 	return path, values
 }
+
+// oracleIntersect is a route's hostnames on a listener as gateway api has
+// them: a route hostname within the listener's, or the listener's within a
+// route wildcard, or the other's when either is empty; none when they share
+// no name
+func oracleIntersect(listener string, route []string) []string {
+	if len(route) == 0 {
+		return []string{listener}
+	}
+	if listener == "" {
+		return route
+	}
+	var out []string
+	add := func(name string) {
+		if !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	within := func(narrow, wide string) bool {
+		suffix, wildcard := strings.CutPrefix(wide, "*.")
+		if !wildcard {
+			return narrow == wide
+		}
+		name := strings.TrimPrefix(narrow, "*")
+		return strings.HasSuffix(name, "."+suffix) && len(name) > len(suffix)+1 || narrow == wide
+	}
+	for _, name := range route {
+		switch {
+		case within(name, listener):
+			add(name)
+		case within(listener, name):
+			add(listener)
+		}
+	}
+	return out
+}

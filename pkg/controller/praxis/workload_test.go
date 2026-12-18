@@ -321,7 +321,7 @@ func TestWorkload_ServicePortFindings(t *testing.T) {
 	}
 }
 
-// TestWorkload_ExtraLabels labels the three published objects, and neither a selector nor the pods.
+// TestWorkload_ExtraLabels labels the three published objects and the pods, under the pods' own labels, and never a selector.
 func TestWorkload_ExtraLabels(t *testing.T) {
 	t.Parallel()
 
@@ -370,12 +370,16 @@ func TestWorkload_ExtraLabels(t *testing.T) {
 	}
 	for what, got := range map[string]map[string]string{
 		"deployment selector": deploy.Spec.Selector.MatchLabels,
-		"pod labels":          deploy.Spec.Template.Labels,
 		"service selector":    svc.Spec.Selector,
 	} {
 		if !reflect.DeepEqual(got, workload.Labels) {
 			t.Errorf("%s = %v, want %v", what, got, workload.Labels)
 		}
+	}
+	podLabels := maps.Clone(workload.ExtraLabels)
+	maps.Copy(podLabels, workload.Labels)
+	if !reflect.DeepEqual(deploy.Spec.Template.Labels, podLabels) {
+		t.Errorf("pod labels = %v, want %v", deploy.Spec.Template.Labels, podLabels)
 	}
 }
 
@@ -405,6 +409,309 @@ func TestWorkload_ExtraLabelFindings(t *testing.T) {
 			}
 			for i, key := range tc.reported {
 				if prefix := fmt.Sprintf("extra label %q: ", key); !strings.HasPrefix(got[i], prefix) {
+					t.Errorf("finding %d = %q, want it to start %q", i, got[i], prefix)
+				}
+			}
+		})
+	}
+}
+
+// publishedObjects reads what Publish wrote for the workload: the config ConfigMap, the ServiceAccount where it publishes one, the
+// Deployment and the Service.
+func publishedObjects(t *testing.T, cl client.Client, workload *Workload, rendered *RenderedWorkload) []client.Object {
+	t.Helper()
+	named := []struct {
+		obj  client.Object
+		name string
+	}{{&appsv1.Deployment{}, workload.Name}, {&corev1.Service{}, workload.Name}}
+	if workload.PublishServiceAccount {
+		named = append(named, struct {
+			obj  client.Object
+			name string
+		}{&corev1.ServiceAccount{}, workload.Spec.ServiceAccountName})
+	}
+	objects := make([]client.Object, 0, 1+len(named))
+	objects = append(objects, fetchConfigMap(t, cl, publishedConfigName(t, workload, rendered)))
+	for _, published := range named {
+		key := types.NamespacedName{Namespace: workload.Namespace, Name: published.name}
+		if err := cl.Get(context.Background(), key, published.obj); err != nil {
+			t.Fatalf("get %T %s: %v", published.obj, key, err)
+		}
+		objects = append(objects, published.obj)
+	}
+	return objects
+}
+
+// publishedDeployment reads the workload's Deployment.
+func publishedDeployment(t *testing.T, cl client.Client, workload *Workload) *appsv1.Deployment {
+	t.Helper()
+	deploy := &appsv1.Deployment{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: workload.Namespace, Name: workload.Name}, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	return deploy
+}
+
+// policyDocuments is what publishPolicyDocuments writes.
+var policyDocuments = map[string]string{"/etc/praxis/policies/edge.yaml": "{}"}
+
+// publishPolicyDocuments writes the policy documents ConfigMap for the workload, as Publish does when the spec references
+// policies, and reads it back.
+func publishPolicyDocuments(t *testing.T, publisher *WorkloadPublisher, workload *Workload) *corev1.ConfigMap {
+	t.Helper()
+	name := policiesConfigMapName(workload, "test")
+	if err := publisher.reconcilePolicyDocuments(context.Background(), workload, name, policyDocuments); err != nil {
+		t.Fatalf("publish policy documents: %v", err)
+	}
+	return fetchConfigMap(t, publisher.Client, name)
+}
+
+// TestWorkload_ExtraAnnotations annotates every published object and the pods, and records on each object, not on the pods, the
+// keys of the extra labels and annotations it put there.
+func TestWorkload_ExtraAnnotations(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.Spec.ServiceAccountName = "edge-identity"
+	workload.PublishServiceAccount = true
+	workload.ExtraLabels = map[string]string{"example.com/team": "edge", "tier": "frontend"}
+	workload.ExtraAnnotations = map[string]string{"example.com/owner": "edge-team", "note": ""}
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered := publishWorkload(t, publisher, workload)
+
+	want := map[string]string{
+		"example.com/owner":        "edge-team",
+		"note":                     "",
+		extraLabelsAnnotation:      "example.com/team,tier",
+		extraAnnotationsAnnotation: "example.com/owner,note",
+	}
+	for _, obj := range append(publishedObjects(t, cl, workload, rendered), publishPolicyDocuments(t, publisher, workload)) {
+		if !reflect.DeepEqual(obj.GetAnnotations(), want) {
+			t.Errorf("%T annotations = %v, want %v", obj, obj.GetAnnotations(), want)
+		}
+		if labels := obj.GetLabels(); labels["example.com/team"] != "edge" || labels["tier"] != "frontend" {
+			t.Errorf("%T labels = %v, want the extra labels", obj, labels)
+		}
+	}
+	startup, err := publisher.startupRevision(ctx, workload, rendered)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	want = map[string]string{"example.com/owner": "edge-team", "note": "", startupRevisionAnnotation: startup}
+	if got := publishedDeployment(t, cl, workload).Spec.Template.Annotations; !reflect.DeepEqual(got, want) {
+		t.Errorf("pod annotations = %v, want %v", got, want)
+	}
+}
+
+// TestWorkload_ExtraMetadataGivesWay puts the extra labels and annotations under every key the publisher sets itself: the pod
+// labels, which the selectors select on, the managed-by label, the startup revision, the stamp of a kept rollout restart and the
+// record of the keys it put there.
+func TestWorkload_ExtraMetadataGivesWay(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	// pod labels as a Proxy's and a Gateway's are, the managed-by label among them
+	workload.Labels = map[string]string{"app.kubernetes.io/instance": "edge", managedByLabel: managedByValue}
+	workload.KeepRolloutRestart = true
+	workload.ExtraLabels = map[string]string{"app.kubernetes.io/instance": "other", managedByLabel: "someone-else"}
+	workload.ExtraAnnotations = map[string]string{
+		startupRevisionAnnotation:  "spoofed",
+		restartedAtAnnotation:      "spoofed",
+		extraLabelsAnnotation:      "spoofed",
+		extraAnnotationsAnnotation: "spoofed",
+	}
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered := publishWorkload(t, publisher, workload)
+	// what kubectl rollout restart writes
+	deploy := publishedDeployment(t, cl, workload)
+	deploy.Spec.Template.Annotations[restartedAtAnnotation] = "2026-12-04T12:00:00Z"
+	if err := cl.Update(ctx, deploy); err != nil {
+		t.Fatalf("update deployment: %v", err)
+	}
+	publishWorkload(t, publisher, workload)
+
+	for _, obj := range append(publishedObjects(t, cl, workload, rendered), publishPolicyDocuments(t, publisher, workload)) {
+		if got := obj.GetLabels()[managedByLabel]; got != managedByValue {
+			t.Errorf("%T managed-by label = %q, want %q", obj, got, managedByValue)
+		}
+		annotations := obj.GetAnnotations()
+		if got, want := annotations[extraLabelsAnnotation], "app.kubernetes.io/instance,app.kubernetes.io/managed-by"; got != want {
+			t.Errorf("%T record of the extra labels = %q, want %q", obj, got, want)
+		}
+		want := "kubectl.kubernetes.io/restartedAt,praxis.io/extra-annotations,praxis.io/extra-labels,praxis.io/startup-revision"
+		if got := annotations[extraAnnotationsAnnotation]; got != want {
+			t.Errorf("%T record of the extra annotations = %q, want %q", obj, got, want)
+		}
+	}
+	deploy = publishedDeployment(t, cl, workload)
+	svc := &corev1.Service{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(deploy), svc); err != nil {
+		t.Fatalf("get service: %v", err)
+	}
+	for what, got := range map[string]map[string]string{
+		"deployment selector": deploy.Spec.Selector.MatchLabels,
+		"service selector":    svc.Spec.Selector,
+		"pod labels":          deploy.Spec.Template.Labels,
+	} {
+		if !reflect.DeepEqual(got, workload.Labels) {
+			t.Errorf("%s = %v, want %v", what, got, workload.Labels)
+		}
+	}
+	startup, err := publisher.startupRevision(ctx, workload, rendered)
+	if err != nil {
+		t.Fatalf("startup revision: %v", err)
+	}
+	annotations := deploy.Spec.Template.Annotations
+	if annotations[startupRevisionAnnotation] != startup || annotations[restartedAtAnnotation] != "2026-12-04T12:00:00Z" {
+		t.Errorf("pod annotations = %v, want startup revision %s and the restart kept", annotations, startup)
+	}
+}
+
+// TestWorkload_ExtraMetadataTakenBack takes back from every published object and the pods the extra labels and annotations the
+// workload no longer has, updates those whose value changed, and leaves what other actors put there.
+func TestWorkload_ExtraMetadataTakenBack(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, owner := nonProxyWorkload()
+	workload.Spec.ServiceAccountName = "edge-identity"
+	workload.PublishServiceAccount = true
+	workload.ExtraLabels = map[string]string{"example.com/team": "edge", "tier": "frontend"}
+	workload.ExtraAnnotations = map[string]string{"example.com/owner": "edge-team", "example.com/note": "first"}
+	cl := proxyTestClientBuilder(scheme).WithObjects(owner).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	publish := func() []client.Object {
+		t.Helper()
+		rendered := publishWorkload(t, publisher, workload)
+		return append(publishedObjects(t, cl, workload, rendered), publishPolicyDocuments(t, publisher, workload))
+	}
+
+	// what other actors put on each object
+	for _, obj := range publish() {
+		labels, annotations := obj.GetLabels(), obj.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		labels["kept"] = "label"
+		annotations["example.com/kept"] = "annotation"
+		obj.SetLabels(labels)
+		obj.SetAnnotations(annotations)
+		if err := cl.Update(ctx, obj); err != nil {
+			t.Fatalf("update %T: %v", obj, err)
+		}
+	}
+
+	workload.ExtraLabels = map[string]string{"example.com/team": "core"}
+	workload.ExtraAnnotations = map[string]string{"example.com/note": "second"}
+	wantLabels := map[string]string{"example.com/team": "core", "kept": "label", managedByLabel: managedByValue}
+	wantAnnotations := map[string]string{
+		"example.com/note":         "second",
+		"example.com/kept":         "annotation",
+		extraLabelsAnnotation:      "example.com/team",
+		extraAnnotationsAnnotation: "example.com/note",
+	}
+	for _, obj := range publish() {
+		if !reflect.DeepEqual(obj.GetLabels(), wantLabels) || !reflect.DeepEqual(obj.GetAnnotations(), wantAnnotations) {
+			t.Errorf("%T labels = %v, annotations = %v, want %v and %v", obj, obj.GetLabels(), obj.GetAnnotations(),
+				wantLabels, wantAnnotations)
+		}
+	}
+	template := publishedDeployment(t, cl, workload).Spec.Template
+	if labels := template.Labels; labels["example.com/team"] != "core" || labels["tier"] != "" {
+		t.Errorf("pod labels = %v, want the extra label updated and the one dropped gone", labels)
+	}
+	if annotations := template.Annotations; annotations["example.com/note"] != "second" || annotations["example.com/owner"] != "" {
+		t.Errorf("pod annotations = %v, want the extra annotation updated and the one dropped gone", annotations)
+	}
+
+	// without any, nothing of them is left, the record included
+	workload.ExtraLabels, workload.ExtraAnnotations = nil, nil
+	wantLabels = map[string]string{"kept": "label", managedByLabel: managedByValue}
+	wantAnnotations = map[string]string{"example.com/kept": "annotation"}
+	for _, obj := range publish() {
+		if !reflect.DeepEqual(obj.GetLabels(), wantLabels) || !reflect.DeepEqual(obj.GetAnnotations(), wantAnnotations) {
+			t.Errorf("%T labels = %v, annotations = %v, want %v and %v", obj, obj.GetLabels(), obj.GetAnnotations(),
+				wantLabels, wantAnnotations)
+		}
+	}
+	template = publishedDeployment(t, cl, workload).Spec.Template
+	if !reflect.DeepEqual(template.Labels, workload.Labels) || len(template.Annotations) != 1 {
+		t.Errorf("pod labels = %v, annotations = %v, want the pod labels and the startup revision alone",
+			template.Labels, template.Annotations)
+	}
+}
+
+// TestWorkload_WithoutExtraMetadata records nothing on the objects of a workload without extra labels or annotations, as a Proxy's
+// is: they carry only what they always did, and publishing again writes nothing.
+func TestWorkload_WithoutExtraMetadata(t *testing.T) {
+	t.Parallel()
+
+	scheme := proxyTestScheme(t)
+	proxy := guardTestProxy()
+	workload := proxyWorkload(proxy)
+	var updates atomic.Int32
+	cl := proxyTestClientBuilder(scheme).WithObjects(proxy).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			updates.Add(1)
+			return c.Update(ctx, obj, opts...)
+		},
+	}).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered := publishWorkload(t, publisher, workload)
+
+	want := map[string]string{managedByLabel: managedByValue}
+	for _, obj := range append(publishedObjects(t, cl, workload, rendered), publishPolicyDocuments(t, publisher, workload)) {
+		if len(obj.GetAnnotations()) > 0 || !reflect.DeepEqual(obj.GetLabels(), want) {
+			t.Errorf("%T labels = %v, annotations = %v, want %v and none", obj, obj.GetLabels(), obj.GetAnnotations(), want)
+		}
+	}
+	template := publishedDeployment(t, cl, workload).Spec.Template
+	if !reflect.DeepEqual(template.Labels, workload.Labels) || len(template.Annotations) != 1 {
+		t.Errorf("pod labels = %v, annotations = %v, want the pod labels and the startup revision alone",
+			template.Labels, template.Annotations)
+	}
+	publishWorkload(t, publisher, workload)
+	publishPolicyDocuments(t, publisher, workload)
+	if got := updates.Load(); got != 0 {
+		t.Errorf("publishing again sent %d updates, want none", got)
+	}
+}
+
+// TestWorkload_ExtraAnnotationFindings reports the extra annotations the API server would refuse, and nothing without any.
+func TestWorkload_ExtraAnnotationFindings(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		reported    []string // how the findings start, in order
+	}{
+		{name: "none"},
+		{name: "valid, the prefix in any case", annotations: map[string]string{
+			"Example.COM/owner": "edge-team", "note": strings.Repeat("n", 4096), "empty": "",
+		}},
+		{name: "invalid keys", annotations: map[string]string{"bad key": "v", "fine": "ok", "": "v"},
+			reported: []string{`extra annotation "": `, `extra annotation "bad key": `}},
+		{name: "more than the API server holds", annotations: map[string]string{"large": strings.Repeat("a", 256<<10)},
+			reported: []string{"extra annotations: "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			workload, _ := nonProxyWorkload()
+			workload.ExtraAnnotations = tc.annotations
+			got := workload.Validate()
+			if len(got) != len(tc.reported) {
+				t.Fatalf("Validate() = %q, want findings starting %q", got, tc.reported)
+			}
+			for i, prefix := range tc.reported {
+				if !strings.HasPrefix(got[i], prefix) {
 					t.Errorf("finding %d = %q, want it to start %q", i, got[i], prefix)
 				}
 			}

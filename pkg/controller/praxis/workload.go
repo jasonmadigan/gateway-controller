@@ -17,6 +17,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -38,10 +39,15 @@ type Workload struct {
 
 	ServicePorts         map[string]int32                 // Service port by listener name, where it is not the listener's own port
 	Certificates         map[string][]ListenerCertificate // by listener name, served in place of the listener's spec TLS; several on a listener need RollOnlyForStartupSettings
-	ExtraLabels          map[string]string                // added to the metadata of every published object, never to a selector
 	PromptConfigDelivery bool                             // after publishing, annotate each pod lacking the config revision, so its kubelet syncs the config at once; with ServeConfigRevision, again one still behind
 	ServeConfigRevision  bool                             // render the readiness listener in every config, in plaintext, also answering the config revision for ServedRevisions
 	DrainOnStop          bool                             // a stopping pod keeps accepting connections for preStopWaitSeconds before Praxis stops, until its endpoints are gone
+
+	// ExtraLabels and ExtraAnnotations go on the metadata of every published object and on the pods, never on a selector, and give
+	// way to any key the publisher sets itself. A later publish takes back those the workload no longer has, and leaves what other
+	// actors put there.
+	ExtraLabels      map[string]string
+	ExtraAnnotations map[string]string
 
 	// RollOnlyForStartupSettings has the startup revision hash what Praxis applies only when it starts: each rendered listener as it
 	// is bound, without its filter chains, whether the chains it runs hold a compression filter, the rendered admin, logging and
@@ -75,7 +81,8 @@ func (w *Workload) Validate() []string {
 	if w.PublishServiceAccount && w.Spec.ServiceAccountName == "" {
 		findings = append(findings, "spec.serviceAccountName: required to publish the ServiceAccount")
 	}
-	return append(findings, w.extraLabelFindings()...)
+	findings = append(findings, w.extraLabelFindings()...)
+	return append(findings, w.extraAnnotationFindings()...)
 }
 
 // maxPort is the highest port a Service takes.
@@ -309,17 +316,81 @@ func (w *Workload) extraLabelFindings() []string {
 	return findings
 }
 
-// addExtraLabels merges the extra labels into a published object's own.
-func (w *Workload) addExtraLabels(obj metav1.Object) {
-	if len(w.ExtraLabels) == 0 {
-		return
+// extraAnnotationFindings reports the extra annotations the API server would refuse on every write: a key that is not a
+// qualified name, which it checks in lower case, and more in all than an object holds.
+func (w *Workload) extraAnnotationFindings() []string {
+	var findings []string
+	for _, key := range slices.Sorted(maps.Keys(w.ExtraAnnotations)) {
+		if problems := validation.IsQualifiedName(strings.ToLower(key)); len(problems) > 0 {
+			findings = append(findings, fmt.Sprintf("extra annotation %q: %s", key, strings.Join(problems, "; ")))
+		}
 	}
-	labels := obj.GetLabels()
-	if labels == nil {
-		labels = map[string]string{}
+	if err := apivalidation.ValidateAnnotationsSize(w.ExtraAnnotations); err != nil {
+		findings = append(findings, "extra annotations: "+err.Error())
 	}
-	maps.Copy(labels, w.ExtraLabels)
-	obj.SetLabels(labels)
+	return findings
+}
+
+const (
+	// extraLabelsAnnotation and extraAnnotationsAnnotation record on a published object, sorted and comma separated, the keys of
+	// the extra labels and annotations the publisher put there, so a later publish can take back those the workload drops.
+	extraLabelsAnnotation      = "praxis.io/extra-labels"
+	extraAnnotationsAnnotation = "praxis.io/extra-annotations"
+)
+
+// setExtraMetadata brings the extra labels and annotations onto a published object, before the publisher sets its own keys so
+// that those win: it takes off the ones its record on the object lists that the workload no longer has, puts on the workload's,
+// and records their keys. What other actors put there stays, and with no extras, now or recorded, the object is left as it is.
+func (w *Workload) setExtraMetadata(obj metav1.Object) {
+	annotations := obj.GetAnnotations()
+	labelsPut, annotationsPut := annotations[extraLabelsAnnotation], annotations[extraAnnotationsAnnotation]
+	obj.SetLabels(withExtrasPut(obj.GetLabels(), labelsPut, w.ExtraLabels))
+	annotations = withExtrasPut(annotations, annotationsPut, w.ExtraAnnotations)
+	annotations = withRecord(annotations, extraLabelsAnnotation, w.ExtraLabels)
+	obj.SetAnnotations(withRecord(annotations, extraAnnotationsAnnotation, w.ExtraAnnotations))
+}
+
+// withExtrasPut returns current with every key of extras, and without the keys of the comma separated record put that extras
+// no longer has; current as it is when neither holds any.
+func withExtrasPut(current map[string]string, put string, extras map[string]string) map[string]string {
+	if put == "" && len(extras) == 0 {
+		return current
+	}
+	if current == nil {
+		current = map[string]string{}
+	}
+	for _, key := range strings.FieldsFunc(put, func(r rune) bool { return r == ',' }) {
+		if _, kept := extras[key]; !kept {
+			delete(current, key)
+		}
+	}
+	maps.Copy(current, extras)
+	return current
+}
+
+// withRecord returns annotations with the keys of extras recorded under record, sorted and comma separated, or without the
+// record when there are none.
+func withRecord(annotations map[string]string, record string, extras map[string]string) map[string]string {
+	if len(extras) == 0 {
+		delete(annotations, record)
+		return annotations
+	}
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[record] = strings.Join(slices.Sorted(maps.Keys(extras)), ",")
+	return annotations
+}
+
+// withExtras returns own with the keys of extras it lacks: on the pod template, which the publisher rewrites whole, what it sets
+// itself wins without a record.
+func withExtras(extras, own map[string]string) map[string]string {
+	if len(extras) == 0 {
+		return own
+	}
+	merged := maps.Clone(extras)
+	maps.Copy(merged, own)
+	return merged
 }
 
 // rendersReadinessListener reports whether the config carries the readiness listener: when no spec listener answers the
@@ -597,7 +668,7 @@ func (r *WorkloadPublisher) reconcileServiceAccount(ctx context.Context, workloa
 		if err := controllerutil.SetControllerReference(workload.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
-		workload.addExtraLabels(desired)
+		workload.setExtraMetadata(desired)
 		setManagedByLabel(desired)
 		desired.AutomountServiceAccountToken = new(false)
 		return nil

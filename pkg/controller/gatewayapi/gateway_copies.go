@@ -298,6 +298,9 @@ func (r *GatewayReconciler) writeCopy(ctx context.Context, gateway *gatewayv1.Ga
 	desired := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: gateway.Namespace,
+			// none of the gateway's infrastructure labels and annotations, here
+			// or on the record: a copy holds a private key, and the gateway's
+			// author must not steer what other controllers do with it
 			Labels: map[string]string{managedByLabel: managedByValue, certificateCopyLabel: "true"},
 			Annotations: map[string]string{
 				copySourceNamespaceAnnotation: source.Namespace, copySourceNameAnnotation: source.Name,

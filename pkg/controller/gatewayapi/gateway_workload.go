@@ -33,6 +33,12 @@ const (
 	namePrefix = "gw-"
 )
 
+// reservedPrefixes start the label and annotation keys a gateway's
+// infrastructure cannot set: gateway api's own, the layer's and the
+// publisher's, and the deployment controller's, which writes its own back,
+// so that the two would rewrite the deployment without end
+var reservedPrefixes = []string{gatewayv1.GroupName + "/", "praxis.io/", "deployment.kubernetes.io/"}
+
 // workloadName names what a gateway publishes: <gateway>-<class> when that
 // is a dns-1035 label, as a service name has to be, and otherwise as much of
 // it as fits, sanitised, with a hash of both names so that it stays unique.
@@ -92,13 +98,14 @@ func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) (*pra
 }
 
 // setExtras puts on the workload what a gateway's has beyond a proxy's: per
-// listener the Service port and the certificates compile chose, the
-// gateway-name label when the name fits a label value, prompt config delivery,
-// the config revision each pod serves, which status waits for, pods that go on
-// accepting while they stop, so a rollout refuses no connection, pods that
-// roll only for what praxis cannot reload, a kubectl rollout restart kept, and
-// a serviceaccount of the workload's name, so the pods of no two gateways
-// share an identity.
+// listener the Service port and the certificates compile chose, the gateway's
+// infrastructure labels and annotations, with the gateway-name and
+// gateway-class-name labels where the names fit a label value, prompt config
+// delivery, the config revision each pod serves, which status waits for, pods
+// that go on accepting while they stop, so a rollout refuses no connection,
+// pods that roll only for what praxis cannot reload, a kubectl rollout restart
+// kept, and a serviceaccount of the workload's name, so the pods of no two
+// gateways share an identity.
 // it returns what the workload cannot carry: a certificate from another
 // namespace, which has no way into the pod yet.
 func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map[string]compile.ListenerExtras) []string {
@@ -109,8 +116,19 @@ func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map
 	workload.KeepRolloutRestart = true
 	workload.PublishServiceAccount = true
 	workload.Spec.ServiceAccountName = workload.Name
-	if len(validation.IsValidLabelValue(gateway.Name)) == 0 {
-		workload.ExtraLabels = map[string]string{gatewayv1.GatewayNameLabelKey: gateway.Name}
+	infrastructure := gateway.Spec.Infrastructure
+	if infrastructure == nil {
+		infrastructure = &gatewayv1.GatewayInfrastructure{}
+	}
+	workload.ExtraLabels = unreserved(infrastructure.Labels)
+	workload.ExtraAnnotations = unreserved(infrastructure.Annotations)
+	for key, name := range map[string]string{
+		gatewayv1.GatewayNameLabelKey:      gateway.Name,
+		gatewayv1.GatewayClassNameLabelKey: string(gateway.Spec.GatewayClassName),
+	} {
+		if len(validation.IsValidLabelValue(name)) == 0 {
+			workload.ExtraLabels[key] = name
+		}
 	}
 
 	elsewhere := sets.New[string]()
@@ -153,6 +171,21 @@ func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map
 		unsupported = append(unsupported, certificateElsewhere(secret))
 	}
 	return unsupported
+}
+
+// unreserved returns the labels or annotations whose keys are under no reserved
+// prefix.
+func unreserved[K, V ~string](metadata map[K]V) map[string]string {
+	kept := make(map[string]string, len(metadata))
+	for key, value := range metadata {
+		reserved := slices.ContainsFunc(reservedPrefixes, func(prefix string) bool {
+			return strings.HasPrefix(string(key), prefix)
+		})
+		if !reserved {
+			kept[string(key)] = string(value)
+		}
+	}
+	return kept
 }
 
 // certificateElsewhere says why the workload cannot carry a certificate

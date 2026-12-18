@@ -129,11 +129,14 @@ not served.
 Each Gateway of an accepted class runs Praxis in a Deployment behind a
 LoadBalancer Service, as a ServiceAccount of its own, all named
 `<gateway>-<class>` (shortened, with a hash, where that is not a valid Service
-name), with its config in a ConfigMap. The Gateway owns all four. The
-ServiceAccount mounts no API token, and what others add to it, annotations and
-image pull secrets for example, is kept. HTTPRoutes attach to its listeners
-and get a parent status entry for it; a rule Praxis cannot serve is left out
-and reported there.
+name), with its config in a ConfigMap. The Gateway owns all four. Its
+`spec.infrastructure` labels and annotations are copied onto all four and onto
+its pods, leaving out keys under `gateway.networking.k8s.io/` and `praxis.io/`,
+where the controller sets its own, and under `deployment.kubernetes.io/`,
+which the Deployment controller writes. The ServiceAccount mounts no API
+token, and what others add to it, annotations and image pull secrets for
+example, is kept. HTTPRoutes attach to its listeners and get a parent status
+entry for it; a rule Praxis cannot serve is left out and reported there.
 A listener certificate from another namespace is served from a copy, as
 described below. The Gateway is `Programmed` once its Deployment is ready,
 every ready pod serves its current config and its Service has a load balancer
@@ -170,7 +173,8 @@ certificates gets new content, which Praxis does not reread, or the image
 changes. Anything else reloads in place, including a route change that
 changes which chains a listener runs, which would roll a `Proxy`'s pods.
 `kubectl rollout restart` rolls a Gateway's pods as it would any
-Deployment's. A `Proxy` keeps the
+Deployment's, and so does a change to its infrastructure labels or
+annotations, which the pods carry. A `Proxy` keeps the
 [reload matrix](docs/operations.md#configuration-changes-the-reload-matrix).
 
 The controller is built against the Gateway API version in `go.mod`. Newer

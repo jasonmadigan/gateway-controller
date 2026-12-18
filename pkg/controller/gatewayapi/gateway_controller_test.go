@@ -882,6 +882,77 @@ func TestReconcileProgramsOnlyTheListenersCompileServed(t *testing.T) {
 
 // compile is never given a listener whose certificate is in another
 // namespace, so a workload carrying one is refused whole should it get one
+// runs reads the metadata of what the test gateway runs: each object it
+// published, and the pod template.
+func runs(t *testing.T, c client.Client) map[string]metav1.Object {
+	t.Helper()
+
+	metadata := map[string]metav1.Object{}
+	for _, obj := range published(t, c) {
+		metadata[fmt.Sprintf("%T", obj)] = obj
+		if deploy, ok := obj.(*appsv1.Deployment); ok {
+			metadata["pod template"] = &deploy.Spec.Template.ObjectMeta
+		}
+	}
+	return metadata
+}
+
+// a gateway's infrastructure labels and annotations reach everything it runs,
+// its pods included, and one taken off the gateway is taken off them all
+func TestReconcilePutsTheInfrastructureMetadataOnWhatItRuns(t *testing.T) {
+	t.Parallel()
+
+	gateway := testGateway(func(gateway *gatewayv1.Gateway) {
+		gateway.Spec.Infrastructure = &gatewayv1.GatewayInfrastructure{
+			Labels:      map[gatewayv1.LabelKey]gatewayv1.LabelValue{"example.com/team": "edge", "tier": "frontend"},
+			Annotations: map[gatewayv1.AnnotationKey]gatewayv1.AnnotationValue{"example.com/owner": "edge-team"},
+		}
+	})
+	var writes sent
+	c := workloadClient(t, writes.funcs(), gateway)
+	tr := &translation{}
+	mustReconcileGateway(t, c, tr)
+	// what was put on and recorded is put on and recorded the same again
+	writes = sent{}
+	mustReconcileGateway(t, c, tr)
+	if writes.total() != 0 {
+		t.Errorf("an unchanged pass sent %+v", writes)
+	}
+
+	want := map[string]string{
+		"example.com/team":                 "edge",
+		"tier":                             "frontend",
+		gatewayv1.GatewayNameLabelKey:      testGatewayKey.Name,
+		gatewayv1.GatewayClassNameLabelKey: "praxis",
+	}
+	found := runs(t, c)
+	if len(found) != 5 {
+		t.Fatalf("read %d objects and templates, want four objects and the pod template", len(found))
+	}
+	for what, obj := range found {
+		for key, value := range want {
+			if got, ok := obj.GetLabels()[key]; !ok || got != value {
+				t.Errorf("%s label %s = %q, want %q", what, key, got, value)
+			}
+		}
+		if got := obj.GetAnnotations()["example.com/owner"]; got != "edge-team" {
+			t.Errorf("%s annotations = %v, want the infrastructure's", what, obj.GetAnnotations())
+		}
+	}
+
+	updated := storedGateway(t, c)
+	delete(updated.Spec.Infrastructure.Labels, "tier")
+	if err := c.Update(t.Context(), updated); err != nil {
+		t.Fatalf("update the gateway: %v", err)
+	}
+	mustReconcileGateway(t, c, tr)
+	for what, obj := range runs(t, c) {
+		if labels := obj.GetLabels(); labels["example.com/team"] != "edge" || labels["tier"] != "" {
+			t.Errorf("%s labels = %v, want the one taken off the gateway gone and the other kept", what, labels)
+		}
+	}
+}
+
 func TestReconcileRefusesWhatTheWorkloadCannotCarryYet(t *testing.T) {
 	t.Parallel()
 

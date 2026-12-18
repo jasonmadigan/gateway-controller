@@ -272,6 +272,37 @@ func TestReconcileServesACertificateFromAnotherNamespaceFromACopy(t *testing.T) 
 
 // a copy goes once nothing serves it: the reference changes, then the grant
 // goes, which attach reports by resolving no certificate
+// a copy holds a private key, so neither it nor its record carries the
+// gateway's infrastructure labels and annotations, which what it runs does
+func TestReconcilePutsNoInfrastructureMetadataOnCopies(t *testing.T) {
+	t.Parallel()
+
+	source := "shared"
+	gateway, tr := copied(&source)
+	gateway.Spec.Infrastructure = &gatewayv1.GatewayInfrastructure{
+		Labels:      map[gatewayv1.LabelKey]gatewayv1.LabelValue{"example.com/team": "edge"},
+		Annotations: map[gatewayv1.AnnotationKey]gatewayv1.AnnotationValue{"example.com/owner": "edge-team"},
+	}
+	c := workloadClient(t, interceptor.Funcs{}, gateway, sourceSecret(source, "first"))
+	mustReconcileGateway(t, c, tr)
+
+	secret := stored(t, c, &corev1.Secret{}, copyKey(source))
+	if want := map[string]string{managedByLabel: managedByValue, certificateCopyLabel: "true"}; !maps.Equal(secret.Labels, want) {
+		t.Errorf("copy labels = %v, want %v", secret.Labels, want)
+	}
+	want := map[string]string{copySourceNamespaceAnnotation: "certs", copySourceNameAnnotation: source}
+	if !maps.Equal(secret.Annotations, want) {
+		t.Errorf("copy annotations = %v, want %v", secret.Annotations, want)
+	}
+	record := stored(t, c, &corev1.ConfigMap{}, recordKey)
+	if want := map[string]string{managedByLabel: managedByValue}; !maps.Equal(record.Labels, want) || len(record.Annotations) != 0 {
+		t.Errorf("record labels = %v, annotations = %v, want %v and none", record.Labels, record.Annotations, want)
+	}
+	if deploy := stored(t, c, &appsv1.Deployment{}, testWorkloadKey); deploy.Labels["example.com/team"] != "edge" {
+		t.Errorf("deployment labels = %v, want the infrastructure's", deploy.Labels)
+	}
+}
+
 func TestReconcileDeletesACopyNoLongerServed(t *testing.T) {
 	t.Parallel()
 

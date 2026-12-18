@@ -131,8 +131,9 @@ func TestGatewayWorkload(t *testing.T) {
 		*service.Type != praxisv1alpha1.ServiceTypeLoadBalancer {
 		t.Errorf("service = %+v, want a load balancer", service)
 	}
-	if want := map[string]string{gatewayv1.GatewayNameLabelKey: testGatewayKey.Name}; !maps.Equal(workload.ExtraLabels, want) {
-		t.Errorf("extra labels = %v, want %v", workload.ExtraLabels, want)
+	want := map[string]string{gatewayv1.GatewayNameLabelKey: testGatewayKey.Name, gatewayv1.GatewayClassNameLabelKey: "praxis"}
+	if !maps.Equal(workload.ExtraLabels, want) || len(workload.ExtraAnnotations) != 0 {
+		t.Errorf("extra labels = %v, annotations = %v, want %v and none", workload.ExtraLabels, workload.ExtraAnnotations, want)
 	}
 	if !workload.PublishServiceAccount || workload.Spec.ServiceAccountName != testWorkload {
 		t.Errorf("publish serviceaccount = %v as %q, want one of the workload's name",
@@ -152,18 +153,87 @@ func TestGatewayWorkload(t *testing.T) {
 	}
 }
 
-// a gateway name may be longer than a label value, and then the label is left
-// off rather than published cut short
+// a gateway or class name may be longer than a label value, and then its
+// label is left off rather than published cut short
 func TestGatewayWorkloadLeavesOffANameNoLabelCanHold(t *testing.T) {
 	t.Parallel()
 
-	gateway := testGateway(func(gateway *gatewayv1.Gateway) {
-		gateway.Name = strings.Repeat("g", validation.LabelValueMaxLength+1)
-	})
-	workload, _ := gatewayWorkload(gateway, compiledListener(testImage))
+	tooLong := strings.Repeat("g", validation.LabelValueMaxLength+1)
+	for _, tt := range []struct {
+		name   string
+		change func(*gatewayv1.Gateway)
+		want   map[string]string
+	}{
+		{
+			name:   "gateway",
+			change: func(gateway *gatewayv1.Gateway) { gateway.Name = tooLong },
+			want:   map[string]string{gatewayv1.GatewayClassNameLabelKey: "praxis"},
+		},
+		{
+			name:   "class",
+			change: func(gateway *gatewayv1.Gateway) { gateway.Spec.GatewayClassName = gatewayv1.ObjectName(tooLong) },
+			want:   map[string]string{gatewayv1.GatewayNameLabelKey: testGatewayKey.Name},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	if len(workload.ExtraLabels) != 0 {
-		t.Errorf("extra labels = %v, want none", workload.ExtraLabels)
+			workload, _ := gatewayWorkload(testGateway(tt.change), compiledListener(testImage))
+			if !maps.Equal(workload.ExtraLabels, tt.want) {
+				t.Errorf("extra labels = %v, want %v", workload.ExtraLabels, tt.want)
+			}
+			if problems := workload.Validate(); len(problems) > 0 {
+				t.Errorf("Validate() = %v", problems)
+			}
+		})
+	}
+}
+
+// a gateway's infrastructure labels and annotations go on what it runs, but
+// none can stand in for those gateway api or the layer sets
+func TestGatewayWorkloadTakesTheInfrastructureMetadata(t *testing.T) {
+	t.Parallel()
+
+	gateway := testGateway(func(gateway *gatewayv1.Gateway) {
+		gateway.Spec.Infrastructure = &gatewayv1.GatewayInfrastructure{
+			Labels: map[gatewayv1.LabelKey]gatewayv1.LabelValue{
+				"example.com/team":                     "edge",
+				"tier":                                 "frontend",
+				gatewayv1.GatewayNameLabelKey:          "spoofed",
+				"gateway.networking.k8s.io/other":      "spoofed",
+				"praxis.io/certificate-copy":           "true",
+				"sub.gateway.networking.k8s.io/kept":   "yes",
+				"gateway.networking.k8s.io.other/kept": "yes",
+			},
+			Annotations: map[gatewayv1.AnnotationKey]gatewayv1.AnnotationValue{
+				"example.com/owner":                      "edge-team",
+				"praxis.io/startup-revision":             "spoofed",
+				"gateway.networking.k8s.io/anything":     "spoofed",
+				"service.beta.kubernetes.io/aws-lb-type": "nlb",
+				// the deployment controller writes this one back
+				"deployment.kubernetes.io/revision": "99",
+			},
+		}
+	})
+	workload, unsupported := gatewayWorkload(gateway, compiledListener(testImage))
+
+	if len(unsupported) != 0 {
+		t.Errorf("unsupported = %v", unsupported)
+	}
+	wantLabels := map[string]string{
+		"example.com/team":                     "edge",
+		"tier":                                 "frontend",
+		"sub.gateway.networking.k8s.io/kept":   "yes",
+		"gateway.networking.k8s.io.other/kept": "yes",
+		gatewayv1.GatewayNameLabelKey:          testGatewayKey.Name,
+		gatewayv1.GatewayClassNameLabelKey:     "praxis",
+	}
+	if !maps.Equal(workload.ExtraLabels, wantLabels) {
+		t.Errorf("extra labels = %v, want %v", workload.ExtraLabels, wantLabels)
+	}
+	wantAnnotations := map[string]string{"example.com/owner": "edge-team", "service.beta.kubernetes.io/aws-lb-type": "nlb"}
+	if !maps.Equal(workload.ExtraAnnotations, wantAnnotations) {
+		t.Errorf("extra annotations = %v, want %v", workload.ExtraAnnotations, wantAnnotations)
 	}
 	if problems := workload.Validate(); len(problems) > 0 {
 		t.Errorf("Validate() = %v", problems)

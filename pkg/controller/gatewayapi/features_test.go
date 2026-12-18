@@ -36,6 +36,17 @@ func TestSupportedFeaturesFitTheStatusField(t *testing.T) {
 	}
 }
 
+// the layer puts a gateway's infrastructure labels and annotations on what it
+// runs and refuses its parametersRef, which is what the suite's tests of the
+// feature check
+func TestSupportedFeaturesClaimGatewayInfrastructure(t *testing.T) {
+	t.Parallel()
+
+	if got := SupportedFeatures(); !slices.Contains(got, features.SupportGatewayInfrastructure) {
+		t.Errorf("supported features = %v, want %s among them", got, features.SupportGatewayInfrastructure)
+	}
+}
+
 func TestSupportedFeaturesReturnsACopy(t *testing.T) {
 	t.Parallel()
 

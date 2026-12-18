@@ -737,7 +737,7 @@ func (r *WorkloadPublisher) reconcileConfigMap(ctx context.Context, proxy *Workl
 		if err := controllerutil.SetControllerReference(proxy.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
-		proxy.addExtraLabels(desired)
+		proxy.setExtraMetadata(desired)
 		setManagedByLabel(desired)
 		desired.Data = map[string]string{configFileName: configData}
 		return nil
@@ -793,7 +793,7 @@ func (r *WorkloadPublisher) reconcilePolicyDocuments(ctx context.Context, proxy 
 		if err := controllerutil.SetControllerReference(proxy.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
-		proxy.addExtraLabels(desired)
+		proxy.setExtraMetadata(desired)
 		setManagedByLabel(desired)
 		desired.Data = data
 		return nil
@@ -822,7 +822,7 @@ func (r *WorkloadPublisher) reconcileDeployment(ctx context.Context, proxy *Work
 		if err := controllerutil.SetControllerReference(proxy.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
-		proxy.addExtraLabels(desired)
+		proxy.setExtraMetadata(desired)
 		setManagedByLabel(desired)
 		replicas := int32(1)
 		if proxy.Spec.Replicas != nil {
@@ -1018,10 +1018,10 @@ func buildPodTemplate(proxy *Workload, revision, cmName string, projections []so
 	}
 	return corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
-			Labels: proxy.podLabels(),
-			Annotations: map[string]string{
+			Labels: withExtras(proxy.ExtraLabels, proxy.podLabels()),
+			Annotations: withExtras(proxy.ExtraAnnotations, map[string]string{
 				startupRevisionAnnotation: revision,
-			},
+			}),
 		},
 		Spec: corev1.PodSpec{
 			ServiceAccountName: proxy.Spec.ServiceAccountName,
@@ -1274,7 +1274,7 @@ func (r *WorkloadPublisher) reconcileService(ctx context.Context, proxy *Workloa
 		if err := controllerutil.SetControllerReference(proxy.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
-		proxy.addExtraLabels(desired)
+		proxy.setExtraMetadata(desired)
 		setManagedByLabel(desired)
 		desired.Spec.Selector = proxy.podLabels()
 		desired.Spec.Type = serviceType(proxy)

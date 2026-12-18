@@ -643,6 +643,80 @@ var _ = Describe("Gateway Controller", func() {
 		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())
 	})
 
+	It("follows a Gateway's infrastructure labels and annotations on what it runs", func(ctx context.Context) {
+		gateway := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: gatewayName, Namespace: namespace},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: gatewayv1.ObjectName(className),
+				Listeners: []gatewayv1.Listener{{
+					Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+				}},
+				Infrastructure: &gatewayv1.GatewayInfrastructure{
+					// with a key of the controller's own of each, which the
+					// gateway cannot set
+					Labels: map[gatewayv1.LabelKey]gatewayv1.LabelValue{
+						"example.com/team": "edge", "tier": "frontend", gatewayv1.GatewayNameLabelKey: "spoofed",
+					},
+					Annotations: map[gatewayv1.AnnotationKey]gatewayv1.AnnotationValue{
+						"example.com/owner": "edge-team", "praxis.io/startup-revision": "spoofed",
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, gateway)).To(Succeed())
+		DeferCleanup(func(ctx context.Context) error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, gateway))
+		})
+		expectPublishedBy(ctx, gateway)
+		name := gatewayName + "-" + className
+
+		// metadata reads each object the gateway runs, and its pod template
+		metadata := func(ctx context.Context, gom Gomega) map[string]metav1.Object {
+			account := &corev1.ServiceAccount{}
+			get(ctx, gom, account, name)
+			objects := workloadObjects(ctx, gom, name)
+			deploy := objects[1].(*appsv1.Deployment)
+			return map[string]metav1.Object{
+				"configmap": objects[0], "deployment": deploy, "service": objects[2], "serviceaccount": account,
+				"pod template": &deploy.Spec.Template.ObjectMeta,
+			}
+		}
+		Eventually(func(gom Gomega, ctx context.Context) {
+			for what, obj := range metadata(ctx, gom) {
+				gom.Expect(obj.GetLabels()).To(SatisfyAll(
+					HaveKeyWithValue("example.com/team", "edge"), HaveKeyWithValue("tier", "frontend"),
+					HaveKeyWithValue(gatewayv1.GatewayNameLabelKey, gatewayName),
+					HaveKeyWithValue(gatewayv1.GatewayClassNameLabelKey, className)), what)
+				gom.Expect(obj.GetAnnotations()).To(HaveKeyWithValue("example.com/owner", "edge-team"), what)
+			}
+		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())
+		deploy := &appsv1.Deployment{}
+		get(ctx, Default, deploy, name)
+		Expect(deploy.Spec.Template.Annotations).To(HaveKeyWithValue("praxis.io/startup-revision", Not(Equal("spoofed"))))
+
+		// a label someone else puts on the Service stays when the gateway
+		// drops one of its own
+		Eventually(func(gom Gomega, ctx context.Context) {
+			service := &corev1.Service{}
+			get(ctx, gom, service, name)
+			service.Labels["example.com/added-by"] = "someone-else"
+			gom.Expect(k8sClient.Update(ctx, service)).To(Succeed())
+		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())
+		patch := client.MergeFrom(gateway.DeepCopy())
+		delete(gateway.Spec.Infrastructure.Labels, "tier")
+		Expect(k8sClient.Patch(ctx, gateway, patch)).To(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			for what, obj := range metadata(ctx, gom) {
+				gom.Expect(obj.GetLabels()).NotTo(HaveKey("tier"), what)
+				gom.Expect(obj.GetLabels()).To(HaveKeyWithValue("example.com/team", "edge"), what)
+			}
+			service := &corev1.Service{}
+			get(ctx, gom, service, name)
+			gom.Expect(service.Labels).To(HaveKeyWithValue("example.com/added-by", "someone-else"))
+		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())
+	})
+
 	It("holds a route's status back until the pods serve the config that carries it", func(ctx context.Context) {
 		const pod = "edge-praxis-5d4f-x2k9q"
 		lagging.set(namespace, pod)

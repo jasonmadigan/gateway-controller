@@ -12,7 +12,7 @@ import (
 // sameNamespaceRules is the intermediate form of the same-namespace Gateway
 // serving rules.
 func sameNamespaceRules(rules ...ir.Rule) *ir.Gateway {
-	return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", rules...))}}
+	return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil, rules...))}}
 }
 
 func headerIs(name, value string) ir.HeaderMatch {
@@ -51,7 +51,7 @@ func TestMatchingConformance(t *testing.T) {
 	run(t, []scenario{
 		{
 			name: "HTTPRouteExactPathMatching",
-			cluster: conformanceBase().add(route(infraNS, "exact-matching", parent("same-namespace"),
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "exact-matching", parent("same-namespace"),
 				rule(match(exact("/one")), backend("infra-backend-v1", 8080)),
 				rule(match(exact("/two")), backend("infra-backend-v2", 8080)))),
 			gateway:   "same-namespace",
@@ -66,7 +66,7 @@ func TestMatchingConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteHeaderMatching",
-			cluster: conformanceBase().add(route(infraNS, "header-matching", parent("same-namespace"),
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "header-matching", parent("same-namespace"),
 				rule(match(header("version", "one")), backend("infra-backend-v1", 8080)),
 				rule(match(header("version", "two")), backend("infra-backend-v2", 8080)),
 				rule(match(header("version", "two"), header("color", "orange")), backend("infra-backend-v1", 8080)),
@@ -94,7 +94,7 @@ func TestMatchingConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteMatching",
-			cluster: conformanceBase().add(route(infraNS, "matching", parent("same-namespace"),
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "matching", parent("same-namespace"),
 				rule(match(prefix("/")), match(header("version", "one")), backend("infra-backend-v1", 8080)),
 				rule(match(prefix("/v2")), match(header("version", "two")), backend("infra-backend-v2", 8080)))),
 			gateway:   "same-namespace",
@@ -113,7 +113,7 @@ func TestMatchingConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteMatchingAcrossRoutes",
-			cluster: conformanceBase().add(
+			cluster: conformanceBase().add(suiteSecrets(),
 				route(infraNS, "matching-part1", parent("same-namespace"),
 					gatewayv1.Hostname("example.com"), gatewayv1.Hostname("example.net"),
 					rule(match(prefix("/")), match(header("version", "one")), backend("infra-backend-v1", 8080))),
@@ -135,7 +135,7 @@ func TestMatchingConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRoutePathMatchOrder",
-			cluster: conformanceBase().add(route(infraNS, "path-matching-order", parent("same-namespace"),
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "path-matching-order", parent("same-namespace"),
 				rule(match(exact("/match")), backend("infra-backend-v1", 8080)),
 				rule(match(exact("/match/exact")), backend("infra-backend-v2", 8080)),
 				rule(match(exact("/match/exact/one")), backend("infra-backend-v3", 8080)),
@@ -161,7 +161,7 @@ func TestMatchingConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteRedirectHostAndStatus",
-			cluster: conformanceBase().add(route(infraNS, "redirect-host-and-status", parent("same-namespace"),
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "redirect-host-and-status", parent("same-namespace"),
 				rule(match(prefix("/hostname-redirect")), requestRedirect(gatewayv1.HTTPRequestRedirectFilter{
 					Hostname: new(gatewayv1.PreciseHostname("example.org")),
 				})),
@@ -184,7 +184,7 @@ func TestMatchingConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteRequestHeaderModifier",
-			cluster: conformanceBase().add(route(infraNS, "request-header-modifier", parent("same-namespace"),
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "request-header-modifier", parent("same-namespace"),
 				rule(match(prefix("/set")), requestHeaderModifier(gatewayv1.HTTPHeaderFilter{
 					Set: setHeaders("X-Header-Set", "set-overwrites-values"),
 				}), backend("infra-backend-v1", 8080)),

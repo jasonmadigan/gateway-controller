@@ -32,7 +32,7 @@ func serviceTypes(written bool) *cluster {
 	headlessManual.Spec.ClusterIP = corev1.ClusterIPNone
 	headlessManual.Spec.Selector = nil
 
-	return conformanceBase().add(
+	return conformanceBase().add(suiteSecrets(),
 		route(infraNS, "service-types", parent("same-namespace"),
 			rule(match(exact("/manual-endpointslices")), backend("manual-endpointslices", 8080)),
 			rule(match(exact("/headless")), backend("headless", 8080)),
@@ -49,7 +49,7 @@ func serviceTypes(written bool) *cluster {
 // oneRule is the intermediate form of the same-namespace Gateway serving
 // one rule of one route.
 func oneRule(c *cluster, name string, backend ir.Backend) *ir.Gateway {
-	return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "",
+	return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
 		servedRule(c.source(infraNS, name, 0), anyHost, everything, backend)))}}
 }
 
@@ -57,7 +57,7 @@ func TestBackendConformance(t *testing.T) {
 	run(t, []scenario{
 		{
 			name: "HTTPRouteInvalidBackendRefUnknownKind",
-			cluster: conformanceBase().add(route(infraNS, "invalid-backend-ref-unknown-kind",
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "invalid-backend-ref-unknown-kind",
 				parent("same-namespace"), rule(backend("infra-backend-v1", 8080,
 					gatewayv1.Group("unknownkind.example.com"), gatewayv1.Kind("NonExistent"))))),
 			gateway:   "same-namespace",
@@ -72,7 +72,7 @@ func TestBackendConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteInvalidCrossNamespaceBackendRef",
-			cluster: conformanceBase().add(route(infraNS, "invalid-cross-namespace-backend-ref",
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "invalid-cross-namespace-backend-ref",
 				parent("same-namespace"), rule(backend("web-backend", 8080, gatewayv1.Namespace(webNS))))),
 			gateway:   "same-namespace",
 			accepted:  gatewayAcceptedWant,
@@ -86,7 +86,7 @@ func TestBackendConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteInvalidNonExistentBackendRef",
-			cluster: conformanceBase().add(route(infraNS, "invalid-nonexistent-backend-ref",
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "invalid-nonexistent-backend-ref",
 				parent("same-namespace"), rule(backend("nonexistent", 8080, gatewayv1.Namespace(infraNS))))),
 			gateway:   "same-namespace",
 			accepted:  gatewayAcceptedWant,
@@ -100,7 +100,7 @@ func TestBackendConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteNoBackendRefs",
-			cluster: conformanceBase().add(route(infraNS, "omitted-backendrefs", parent("same-namespace"),
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "omitted-backendrefs", parent("same-namespace"),
 				rule(match(exact("/omitted-no-forward"))),
 				rule(match(exact("/empty-no-forward"))),
 				rule(match(prefix("/")), backend("infra-backend-v1", 8080)))),
@@ -109,7 +109,7 @@ func TestBackendConformance(t *testing.T) {
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "omitted-backendrefs")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
 					servedRule(c.source(infraNS, "omitted-backendrefs", 0), anyHost,
 						[]ir.Match{matchExact("/omitted-no-forward")}, answering(http.StatusInternalServerError)),
 					servedRule(c.source(infraNS, "omitted-backendrefs", 1), anyHost,
@@ -121,7 +121,7 @@ func TestBackendConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteRuleOrder",
-			cluster: conformanceBase().add(
+			cluster: conformanceBase().add(suiteSecrets(),
 				route(infraNS, "rule-order", parent("same-namespace"),
 					rule(match(exact("/rule-order"), header("x-version", "one"), header("x-color", "blue")),
 						backend("infra-backend-v1", 8080)),
@@ -142,7 +142,7 @@ func TestBackendConformance(t *testing.T) {
 			served: func(c *cluster) *ir.Gateway {
 				version, color := ir.HeaderMatch{Name: "x-version", Value: "one"}, ir.HeaderMatch{Name: "x-color", Value: "blue"}
 				invalid := []ir.Match{matchExact("/rule-order-invalid-backend")}
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
 					servedRule(c.source(infraNS, "rule-order", 0), anyHost,
 						[]ir.Match{matchExact("/rule-order", version, color)}, forwardTo(group(1, infraV1...))),
 					servedRule(c.source(infraNS, "rule-order", 1), anyHost,
@@ -165,7 +165,7 @@ func TestBackendConformance(t *testing.T) {
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "service-types")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
 					servedRule(c.source(infraNS, "service-types", 0), anyHost,
 						[]ir.Match{matchExact("/manual-endpointslices")}, answering(http.StatusServiceUnavailable)),
 					servedRule(c.source(infraNS, "service-types", 1), anyHost,
@@ -183,7 +183,7 @@ func TestBackendConformance(t *testing.T) {
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "service-types")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
 					servedRule(c.source(infraNS, "service-types", 0), anyHost,
 						[]ir.Match{matchExact("/manual-endpointslices")}, forwardTo(group(1, infraV1...))),
 					servedRule(c.source(infraNS, "service-types", 1), anyHost,
@@ -195,7 +195,7 @@ func TestBackendConformance(t *testing.T) {
 		},
 		{
 			name: "HTTPRouteWeight",
-			cluster: conformanceBase().add(route(infraNS, "weighted-backends", parent("same-namespace"),
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "weighted-backends", parent("same-namespace"),
 				rule(backend("infra-backend-v1", 8080, weight(70)), backend("infra-backend-v2", 8080, weight(30)),
 					backend("infra-backend-v3", 8080, weight(0))))),
 			gateway:   "same-namespace",

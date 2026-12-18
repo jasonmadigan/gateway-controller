@@ -38,6 +38,7 @@ var (
 	listenerAccepted = holds(gatewayv1.ListenerConditionAccepted, gatewayv1.ListenerReasonAccepted)
 	listenerResolved = holds(gatewayv1.ListenerConditionResolvedRefs, gatewayv1.ListenerReasonResolvedRefs)
 	notConflicted    = fails(gatewayv1.ListenerConditionConflicted, gatewayv1.ListenerReasonNoConflicts)
+	overlapping      = holds(gatewayv1.ListenerConditionOverlappingTLSConfig, gatewayv1.ListenerReasonOverlappingHostnames)
 
 	routeAccepted    = holds(gatewayv1.RouteConditionAccepted, gatewayv1.RouteReasonAccepted)
 	routeResolved    = holds(gatewayv1.RouteConditionResolvedRefs, gatewayv1.RouteReasonResolvedRefs)
@@ -71,12 +72,12 @@ type listenerWant struct {
 }
 
 // healthy is a listener that takes HTTPRoutes and has nothing wrong with it.
-func healthy(name string, attached int32) listenerWant {
+func healthy(name string, attached int32, extra ...want) listenerWant {
 	return listenerWant{
 		name:       name,
 		kinds:      httpRouteKinds,
 		attached:   attached,
-		conditions: []want{listenerAccepted, listenerResolved, notConflicted},
+		conditions: append([]want{listenerAccepted, listenerResolved, notConflicted}, extra...),
 	}
 }
 
@@ -149,6 +150,7 @@ func requireOrderFree(t *testing.T, in *Input, out *Output, reorderings int) {
 		reordered.Namespaces = shuffle(rng, in.Namespaces)
 		reordered.Services = shuffle(rng, in.Services)
 		reordered.EndpointSlices = shuffle(rng, in.EndpointSlices)
+		reordered.Secrets = shuffle(rng, in.Secrets)
 		again, err := Attach(&reordered)
 		if err != nil {
 			t.Fatalf("Attach() of reordered input error = %v", err)
@@ -168,7 +170,7 @@ func shuffle[Item any](rng *rand.Rand, items []Item) []Item {
 // snapshot deep copies every object an Input points to.
 func snapshot(in *Input) []any {
 	copies := make([]any, 0, 2+len(in.Routes)+len(in.Namespaces)+
-		len(in.Services)+len(in.EndpointSlices))
+		len(in.Services)+len(in.EndpointSlices)+len(in.Secrets))
 	copies = append(copies, in.ControllerName, in.Gateway.DeepCopy())
 	for _, route := range in.Routes {
 		copies = append(copies, route.DeepCopy())
@@ -180,6 +182,9 @@ func snapshot(in *Input) []any {
 		copies = append(copies, object.DeepCopy())
 	}
 	for _, object := range in.EndpointSlices {
+		copies = append(copies, object.DeepCopy())
+	}
+	for _, object := range in.Secrets {
 		copies = append(copies, object.DeepCopy())
 	}
 	return copies
@@ -343,13 +348,12 @@ func nothingServed(*cluster) *ir.Gateway {
 	return &ir.Gateway{}
 }
 
-//nolint:unparam // expectations name each port in full, though every one here is http on 80
 func port(number int32, protocol ir.Protocol, listeners ...ir.Listener) ir.Port {
 	return ir.Port{Number: number, Protocol: protocol, Listeners: listeners}
 }
 
-func servedListener(name, hostname string, rules ...ir.Rule) ir.Listener {
-	return ir.Listener{Name: name, Hostname: hostname, Rules: rules}
+func servedListener(name, hostname string, certificate *ir.SecretRef, rules ...ir.Rule) ir.Listener {
+	return ir.Listener{Name: name, Hostname: hostname, Certificate: certificate, Rules: rules}
 }
 
 func servedRule(source ir.RuleSource, hostnames []string, matches []ir.Match, backend ir.Backend, filters ...ir.Filter) ir.Rule {
@@ -388,4 +392,6 @@ var (
 	anyHost = []string{""}
 	// everything is the match of a rule without matches
 	everything = []ir.Match{matchPrefix("/")}
+
+	infraCertificateRef = &ir.SecretRef{Namespace: infraNS, Name: infraCertificate}
 )

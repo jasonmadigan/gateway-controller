@@ -12,6 +12,7 @@ import (
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/praxis"
 )
 
@@ -164,6 +165,9 @@ func TestGatewayWorkloadLeavesOffANameNoLabelCanHold(t *testing.T) {
 func TestSetExtras(t *testing.T) {
 	t.Parallel()
 
+	certificate := func(namespace, name string, serverNames ...string) compile.Certificate {
+		return compile.Certificate{Secret: ir.SecretRef{Namespace: namespace, Name: name}, ServerNames: serverNames}
+	}
 	listening := func(port int32) *praxis.Workload {
 		return &praxis.Workload{Namespace: testNamespace, Spec: &praxisv1alpha1.ProxySpec{
 			Listeners: []praxisv1alpha1.Listener{{Name: "port-443", Port: port}},
@@ -171,9 +175,10 @@ func TestSetExtras(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		extras    compile.ListenerExtras
-		wantPorts map[string]int32
+		name             string
+		extras           compile.ListenerExtras
+		wantPorts        map[string]int32
+		wantCertificates map[string][]praxis.ListenerCertificate
 	}{
 		{name: "a service port that is the container port", extras: compile.ListenerExtras{ServicePort: 8443}},
 		{name: "no service port", extras: compile.ListenerExtras{}},
@@ -181,6 +186,28 @@ func TestSetExtras(t *testing.T) {
 			name:      "a privileged port served from an unprivileged container port",
 			extras:    compile.ListenerExtras{ServicePort: 443},
 			wantPorts: map[string]int32{"port-443": 443},
+		},
+		{
+			name:      "one certificate from the gateway's namespace",
+			extras:    compile.ListenerExtras{ServicePort: 443, Certificates: []compile.Certificate{certificate(testNamespace, "cert")}},
+			wantPorts: map[string]int32{"port-443": 443},
+			wantCertificates: map[string][]praxis.ListenerCertificate{
+				"port-443": {{SecretName: "cert"}},
+			},
+		},
+		{
+			name: "several certificates, in the order compile chose",
+			extras: compile.ListenerExtras{ServicePort: 443, Certificates: []compile.Certificate{
+				certificate(testNamespace, "b", "b.example.com"),
+				{Secret: ir.SecretRef{Namespace: testNamespace, Name: "fallback"}, Default: true},
+				certificate(testNamespace, "a", "a.example.com", "*.a.example.com"),
+			}},
+			wantPorts: map[string]int32{"port-443": 443},
+			wantCertificates: map[string][]praxis.ListenerCertificate{"port-443": {
+				{SecretName: "b", ServerNames: []string{"b.example.com"}},
+				{SecretName: "fallback", Default: true},
+				{SecretName: "a", ServerNames: []string{"a.example.com", "*.a.example.com"}},
+			}},
 		},
 	}
 
@@ -194,7 +221,31 @@ func TestSetExtras(t *testing.T) {
 			if !maps.Equal(workload.ServicePorts, tt.wantPorts) {
 				t.Errorf("service ports = %v, want %v", workload.ServicePorts, tt.wantPorts)
 			}
+			if !equality.Semantic.DeepEqual(workload.Certificates, tt.wantCertificates) {
+				t.Errorf("certificates = %+v, want %+v", workload.Certificates, tt.wantCertificates)
+			}
+			if got, want := certificatesReadAtStartup(workload), len(tt.wantCertificates["port-443"]) > 1; got != want {
+				t.Errorf("certificatesReadAtStartup() = %v, want %v", got, want)
+			}
 		})
+	}
+}
+
+// the workload must not share compile's slices, which a later pass reuses
+func TestSetExtrasCopiesServerNames(t *testing.T) {
+	t.Parallel()
+
+	names := []string{"a.example.com"}
+	workload := &praxis.Workload{Namespace: testNamespace, Spec: &praxisv1alpha1.ProxySpec{
+		Listeners: []praxisv1alpha1.Listener{{Name: "port-443", Port: 8443}},
+	}}
+	setExtras(workload, testGateway(), map[string]compile.ListenerExtras{"port-443": {Certificates: []compile.Certificate{
+		{Secret: ir.SecretRef{Namespace: testNamespace, Name: "a"}, ServerNames: names},
+	}}})
+
+	workload.Certificates["port-443"][0].ServerNames[0] = "changed.example.com"
+	if names[0] != "a.example.com" {
+		t.Error("the workload's server names are compile's")
 	}
 }
 

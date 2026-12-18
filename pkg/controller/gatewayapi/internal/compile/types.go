@@ -23,6 +23,9 @@ type Output struct {
 	// Unserved lists the rules left out of Spec because Praxis cannot serve
 	// them as Gateway API defines them.
 	Unserved []Unserved
+	// UnservedListeners lists the Gateway listeners that Spec leaves out, or
+	// serves for fewer hostnames than Gateway API defines.
+	UnservedListeners []UnservedListener
 }
 
 // ListenerExtras is what a Praxis listener needs beyond its entry in Spec.
@@ -30,6 +33,18 @@ type ListenerExtras struct {
 	// ServicePort is the Gateway listener port. The listener in Spec carries
 	// the container port, which differs when the Gateway port is privileged.
 	ServicePort int32
+	// Certificates are served on the listener, chosen by SNI when there is
+	// more than one. Empty on a listener without TLS.
+	Certificates []Certificate
+}
+
+// Certificate is one serving certificate and the SNI names it answers.
+type Certificate struct {
+	Secret ir.SecretRef
+	// ServerNames is empty for a default certificate and for a lone one.
+	ServerNames []string
+	// Default marks the certificate served when SNI matches no name.
+	Default bool
 }
 
 // Unserved is a rule that was left out, and why.
@@ -38,5 +53,13 @@ type Unserved struct {
 	Listener string
 	Source   ir.RuleSource
 	// Message says what Praxis cannot do, for the route's status.
+	Message string
+}
+
+// UnservedListener is a Gateway listener left out or narrowed, and why.
+type UnservedListener struct {
+	// Name is the Gateway listener's name.
+	Name string
+	// Message says what Praxis cannot do, for the listener's status.
 	Message string
 }

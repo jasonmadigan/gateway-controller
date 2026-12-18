@@ -219,24 +219,36 @@ func TestUnservedListeners(t *testing.T) {
 	attached := &attach.Output{
 		Gateway: &ir.Gateway{Ports: []ir.Port{
 			{Number: 80, Listeners: []ir.Listener{{Name: "http"}}},
-			{Number: 443, Listeners: []ir.Listener{{Name: "https-b"}}},
+			{Number: 443, Listeners: []ir.Listener{{Name: "https-a"}, {Name: "https-b"}}},
 		}},
 		Conditions: []metav1.Condition{condition(string(gatewayv1.GatewayConditionAccepted), metav1.ConditionTrue,
 			string(gatewayv1.GatewayReasonListenersNotValid))},
 		Listeners: []gatewayv1.ListenerStatus{
-			listener("http", valid), listener("https-b", valid), listener("bad", invalid),
+			listener("http", valid), listener("https-a", valid), listener("https-b", valid), listener("bad", invalid),
+			// valid, and left out as its certificate does not resolve
+			listener("uncertified", valid, condition(string(gatewayv1.ListenerConditionResolvedRefs),
+				metav1.ConditionFalse, string(gatewayv1.ListenerReasonInvalidCertificateRef))),
 			// valid, and left out for a reason attach does not report
 			listener("unexplained", valid),
 		},
 	}
-	// compile served port 80 alone
+	// compile served port 80 alone, said why it left https-a out and that it
+	// narrowed http, and would have nothing to say of a listener attach refused
 	compiled := &compile.Output{
 		Listeners: map[string]compile.ListenerExtras{"port-80": {ServicePort: 80}},
+		UnservedListeners: []compile.UnservedListener{
+			{Name: "https-a", Message: "cannot choose its certificate"},
+			{Name: "http", Message: "serves fewer hostnames"},
+			{Name: "unknown", Message: "no such listener"},
+		},
 	}
 
 	want := map[gatewayv1.SectionName]string{
+		"http":        "serves fewer hostnames",
+		"https-a":     "cannot choose its certificate",
 		"https-b":     "Nothing on port 443 compiles to Praxis configuration, so the listener is not served",
 		"bad":         "The listener is not valid, so it is not served",
+		"uncertified": "The listener's certificate does not resolve, so it is not served",
 		"unexplained": "The listener is not served",
 	}
 	if got := unservedListeners(attached, compiled); !maps.Equal(got, want) {
@@ -244,7 +256,7 @@ func TestUnservedListeners(t *testing.T) {
 	}
 	// without compile's word, only attach's counts
 	if got, want := unservedListeners(attached, nil), map[gatewayv1.SectionName]string{
-		"bad": want["bad"], "unexplained": want["unexplained"],
+		"bad": want["bad"], "uncertified": want["uncertified"], "unexplained": want["unexplained"],
 	}; !maps.Equal(got, want) {
 		t.Errorf("unservedListeners() before compile = %v, want %v", got, want)
 	}

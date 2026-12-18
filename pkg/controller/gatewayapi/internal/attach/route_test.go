@@ -11,7 +11,7 @@ import (
 // hostnameIntersection transcribes tests/httproute-hostname-intersection.yaml.
 func hostnameIntersection() *cluster {
 	intersection := parent("httproute-hostname-intersection", gatewayv1.Namespace(infraNS))
-	return conformanceBase().add(
+	return conformanceBase().add(suiteSecrets(),
 		gateway("httproute-hostname-intersection",
 			listener("listener-1", gatewayv1.HTTPProtocolType, 80, gatewayv1.NamespacesFromSame,
 				gatewayv1.Hostname("very.specific.com")),
@@ -53,7 +53,7 @@ func listenerHostnameMatching() *cluster {
 	matching := func(section string) gatewayv1.ParentReference {
 		return parent("httproute-listener-hostname-matching", gatewayv1.Namespace(infraNS), gatewayv1.SectionName(section))
 	}
-	return conformanceBase().add(
+	return conformanceBase().add(suiteSecrets(),
 		gateway("httproute-listener-hostname-matching",
 			listener("listener-1", gatewayv1.HTTPProtocolType, 80, gatewayv1.NamespacesFromSame,
 				gatewayv1.Hostname("bar.com")),
@@ -72,7 +72,7 @@ func listenerHostnameMatching() *cluster {
 
 // multipleGateways transcribes tests/httproute-multiple-gateways.yaml.
 func multipleGateways() *cluster {
-	return conformanceBase().add(
+	return conformanceBase().add(suiteSecrets(),
 		route(infraNS, "multiple-gateways-shared-route", parent("same-namespace"), parent("all-namespaces"),
 			rule(match(prefix("/shared")), backend("infra-backend-v1", 8080))),
 		route(infraNS, "same-namespace-dedicated-route", parent("same-namespace"),
@@ -92,14 +92,14 @@ func TestRouteAttachmentConformance(t *testing.T) {
 	run(t, []scenario{
 		{
 			name: "HTTPRouteCrossNamespace",
-			cluster: conformanceBase().add(route(webNS, "cross-namespace",
+			cluster: conformanceBase().add(suiteSecrets(), route(webNS, "cross-namespace",
 				parent("backend-namespaces", gatewayv1.Namespace(infraNS)), rule(backend("web-backend", 8080)))),
 			gateway:   "backend-namespaces",
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(webNS, "cross-namespace")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", servedRule(
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil, servedRule(
 					c.source(webNS, "cross-namespace", 0), anyHost, everything, forwardTo(group(1, web...)))))}}
 			},
 		},
@@ -122,16 +122,16 @@ func TestRouteAttachmentConformance(t *testing.T) {
 			},
 			served: func(c *cluster) *ir.Gateway {
 				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP,
-					servedListener("listener-1", "very.specific.com",
+					servedListener("listener-1", "very.specific.com", nil,
 						servedRule(c.source(infraNS, "specific-host-matches-listener-specific-host", 0),
 							[]string{"very.specific.com"}, []ir.Match{matchPrefix("/s1")}, forwardTo(group(1, infraV1...))),
 						servedRule(c.source(infraNS, "wildcard-host-matches-listener-specific-host", 0),
 							[]string{"very.specific.com"}, []ir.Match{matchPrefix("/s3")}, forwardTo(group(1, infraV3...)))),
-					servedListener("listener-2", "*.wildcard.io",
+					servedListener("listener-2", "*.wildcard.io", nil,
 						servedRule(c.source(infraNS, "specific-host-matches-listener-wildcard-host", 0),
 							[]string{"foo.wildcard.io", "bar.wildcard.io", "foo.bar.wildcard.io"},
 							[]ir.Match{matchPrefix("/s2")}, forwardTo(group(1, infraV2...)))),
-					servedListener("listener-3", "*.anotherwildcard.io",
+					servedListener("listener-3", "*.anotherwildcard.io", nil,
 						servedRule(c.source(infraNS, "wildcard-host-matches-listener-wildcard-host", 0),
 							[]string{"*.anotherwildcard.io"}, []ir.Match{matchPrefix("/s4")}, forwardTo(group(1, infraV1...)))),
 				)}}
@@ -145,15 +145,49 @@ func TestRouteAttachmentConformance(t *testing.T) {
 			listeners: []listenerWant{healthy("listener-1", 1)},
 			routes:    []routeWant{accepted(infraNS, "httproute-hostname-intersection-all")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("listener-1", "",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("listener-1", "", nil,
 					servedRule(c.source(infraNS, "httproute-hostname-intersection-all", 0),
 						[]string{"first.com", "sub.first.com", "second.com", "sub.second.com"}, everything,
 						forwardTo(group(1, infraV2...)))))}}
 			},
 		},
 		{
+			name: "HTTPRouteHTTPSListener",
+			cluster: conformanceBase().add(suiteSecrets(),
+				route(infraNS, "httproute-https-test", parent("same-namespace-with-https-listener"),
+					gatewayv1.Hostname("example.org"), rule(backend("infra-backend-v1", 8080))),
+				route(infraNS, "httproute-https-test-no-hostname",
+					parent("same-namespace-with-https-listener", gatewayv1.SectionName("https-with-hostname")),
+					rule(backend("infra-backend-v2", 8080)))),
+			gateway:  "same-namespace-with-https-listener",
+			accepted: gatewayAcceptedWant,
+			listeners: []listenerWant{
+				healthy("https", 1, overlapping),
+				healthy("https-with-hostname", 1, overlapping),
+				healthy("https-with-wildcard-hostname", 0, overlapping),
+				healthy("https-with-hostname-matching-wildcard", 0, overlapping),
+			},
+			routes: []routeWant{
+				accepted(infraNS, "httproute-https-test"),
+				accepted(infraNS, "httproute-https-test-no-hostname"),
+			},
+			served: func(c *cluster) *ir.Gateway {
+				return &ir.Gateway{Ports: []ir.Port{port(443, ir.ProtocolHTTPS,
+					servedListener("https", "", infraCertificateRef,
+						servedRule(c.source(infraNS, "httproute-https-test", 0), []string{"example.org"}, everything,
+							forwardTo(group(1, infraV1...)))),
+					servedListener("https-with-hostname", "second-example.org", infraCertificateRef,
+						servedRule(c.source(infraNS, "httproute-https-test-no-hostname", 0),
+							[]string{"second-example.org"}, everything, forwardTo(group(1, infraV2...)))),
+					servedListener("https-with-wildcard-hostname", "*.wildcard.org", infraCertificateRef),
+					servedListener("https-with-hostname-matching-wildcard", "fourth-example.wildcard.org",
+						infraCertificateRef),
+				)}}
+			},
+		},
+		{
 			name: "HTTPRouteInvalidCrossNamespaceParentRef",
-			cluster: conformanceBase().add(route(webNS, "invalid-cross-namespace-parent-ref",
+			cluster: conformanceBase().add(suiteSecrets(), route(webNS, "invalid-cross-namespace-parent-ref",
 				parent("same-namespace", gatewayv1.Namespace(infraNS)), rule(backend("web-backend", 8080)))),
 			gateway:   "same-namespace",
 			accepted:  gatewayAcceptedWant,
@@ -162,12 +196,12 @@ func TestRouteAttachmentConformance(t *testing.T) {
 				rejectedRoute(gatewayv1.RouteReasonNotAllowedByListeners), routeResolved,
 			}}}},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
 			},
 		},
 		{
 			name: "HTTPRouteInvalidParentRefNotMatchingSectionName",
-			cluster: conformanceBase().add(route(infraNS, "httproute-listener-not-matching-section-name",
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "httproute-listener-not-matching-section-name",
 				parent("same-namespace", gatewayv1.Namespace(infraNS), int32(80), gatewayv1.SectionName("http1")),
 				rule(backend("infra-backend-v1", 8080, gatewayv1.Kind("Service"))))),
 			gateway:   "same-namespace",
@@ -176,7 +210,7 @@ func TestRouteAttachmentConformance(t *testing.T) {
 			routes: []routeWant{{namespace: infraNS, name: "httproute-listener-not-matching-section-name",
 				parents: [][]want{{rejectedRoute(gatewayv1.RouteReasonNoMatchingParent), routeResolved}}}},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
 			},
 		},
 		{
@@ -197,13 +231,13 @@ func TestRouteAttachmentConformance(t *testing.T) {
 			served: func(c *cluster) *ir.Gateway {
 				v3 := c.source(infraNS, "backend-v3", 0)
 				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP,
-					servedListener("listener-1", "bar.com", servedRule(c.source(infraNS, "backend-v1", 0),
+					servedListener("listener-1", "bar.com", nil, servedRule(c.source(infraNS, "backend-v1", 0),
 						[]string{"bar.com"}, everything, forwardTo(group(1, infraV1...)))),
-					servedListener("listener-2", "foo.bar.com", servedRule(c.source(infraNS, "backend-v2", 0),
+					servedListener("listener-2", "foo.bar.com", nil, servedRule(c.source(infraNS, "backend-v2", 0),
 						[]string{"foo.bar.com"}, everything, forwardTo(group(1, infraV2...)))),
-					servedListener("listener-3", "*.bar.com",
+					servedListener("listener-3", "*.bar.com", nil,
 						servedRule(v3, []string{"*.bar.com"}, everything, forwardTo(group(1, infraV3...)))),
-					servedListener("listener-4", "*.foo.com",
+					servedListener("listener-4", "*.foo.com", nil,
 						servedRule(v3, []string{"*.foo.com"}, everything, forwardTo(group(1, infraV3...)))),
 				)}}
 			},
@@ -219,7 +253,7 @@ func TestRouteAttachmentConformance(t *testing.T) {
 				accepted(infraNS, "same-namespace-dedicated-route"),
 			},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
 					servedRule(c.source(infraNS, "multiple-gateways-shared-route", 0), anyHost,
 						[]ir.Match{matchPrefix("/shared")}, forwardTo(group(1, infraV1...))),
 					servedRule(c.source(infraNS, "same-namespace-dedicated-route", 0), anyHost, everything,
@@ -238,7 +272,7 @@ func TestRouteAttachmentConformance(t *testing.T) {
 				accepted(infraNS, "all-namespaces-dedicated-route"),
 			},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
 					servedRule(c.source(infraNS, "multiple-gateways-shared-route", 0), anyHost,
 						[]ir.Match{matchPrefix("/shared")}, forwardTo(group(1, infraV1...))),
 					servedRule(c.source(infraNS, "all-namespaces-dedicated-route", 0), anyHost, everything,
@@ -248,25 +282,25 @@ func TestRouteAttachmentConformance(t *testing.T) {
 		},
 		{
 			name:      "HTTPRouteObservedGenerationBump/before the change",
-			cluster:   conformanceBase().add(generationBump),
+			cluster:   conformanceBase().add(suiteSecrets(), generationBump),
 			gateway:   "same-namespace",
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "observed-generation-bump")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", servedRule(
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil, servedRule(
 					c.source(infraNS, "observed-generation-bump", 0), anyHost, everything, forwardTo(group(1, infraV1...)))))}}
 			},
 		},
 		{
 			name:      "HTTPRouteObservedGenerationBump/after the change",
-			cluster:   conformanceBase().add(bumpedRoute),
+			cluster:   conformanceBase().add(suiteSecrets(), bumpedRoute),
 			gateway:   "same-namespace",
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "observed-generation-bump")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", servedRule(
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil, servedRule(
 					c.source(infraNS, "observed-generation-bump", 0), anyHost, everything, forwardTo(group(1, infraV2...)))))}}
 			},
 		},
@@ -274,7 +308,7 @@ func TestRouteAttachmentConformance(t *testing.T) {
 			// the entry for the Gateway nobody manages is not this
 			// package's to report; merging it is the reconciler's
 			name: "HTTPRoutePreserveForeignStatus",
-			cluster: conformanceBase().add(route(infraNS, "preserve-foreign-status",
+			cluster: conformanceBase().add(suiteSecrets(), route(infraNS, "preserve-foreign-status",
 				parent("same-namespace"), parent("unmanaged-gateway"),
 				rule(match(prefix("/preserve-foreign-status")), backend("infra-backend-v1", 8080)))),
 			gateway:   "same-namespace",
@@ -282,7 +316,7 @@ func TestRouteAttachmentConformance(t *testing.T) {
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "preserve-foreign-status")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", servedRule(
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil, servedRule(
 					c.source(infraNS, "preserve-foreign-status", 0), anyHost,
 					[]ir.Match{matchPrefix("/preserve-foreign-status")}, forwardTo(group(1, infraV1...)))))}}
 			},

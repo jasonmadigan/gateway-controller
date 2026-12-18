@@ -1,8 +1,16 @@
 package attach
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,6 +34,7 @@ const (
 
 	// the suite's certificate Secrets
 	infraCertificate = "tls-validity-checks-certificate"
+	webCertificate   = "certificate"
 )
 
 var epoch = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
@@ -37,6 +46,7 @@ type cluster struct {
 	namespaces     []*corev1.Namespace
 	services       []*corev1.Service
 	endpointSlices []*discoveryv1.EndpointSlice
+	secrets        []*corev1.Secret
 }
 
 // add creates objects, or replaces those of the same kind and name. Routes
@@ -61,6 +71,8 @@ func (c *cluster) add(objects ...any) *cluster {
 			c.services = replace(c.services, typed)
 		case *discoveryv1.EndpointSlice:
 			c.endpointSlices = replace(c.endpointSlices, typed)
+		case *corev1.Secret:
+			c.secrets = replace(c.secrets, typed)
 		default:
 			panic(fmt.Sprintf("cluster cannot hold a %T", object))
 		}
@@ -93,6 +105,7 @@ func (c *cluster) input(name string) *Input {
 		Namespaces:     c.namespaces,
 		Services:       c.services,
 		EndpointSlices: c.endpointSlices,
+		Secrets:        c.secrets,
 	}
 	for _, gateway := range c.gateways {
 		if gateway.Name == name {
@@ -130,7 +143,8 @@ func (c *cluster) source(namespace, name string, idx int) ir.RuleSource {
 }
 
 // conformanceBase transcribes what the suite's base/manifests.yaml leaves
-// in the cluster, with the ready endpoints of its Deployments.
+// in the cluster, with the ready endpoints of its Deployments. The suite
+// creates its certificate Secrets after the Gateways; suiteSecrets has them.
 func conformanceBase() *cluster {
 	infraHTTPS := certificateRef(infraCertificate, infraNS)
 	return new(cluster).add(
@@ -178,6 +192,12 @@ var (
 	appV2   = []string{"10.2.2.1"}
 	web     = []string{"10.3.1.1"}
 )
+
+// suiteSecrets are the certificate Secrets the suite creates once the base
+// manifests are applied.
+func suiteSecrets() []any {
+	return []any{tlsSecret(infraNS, infraCertificate), tlsSecret(webNS, webCertificate)}
+}
 
 // simpleBackend is a Service with one unnamed port 8080 onto 3000, and the
 // slice the EndpointSlice controller writes for its ready pods.
@@ -423,4 +443,53 @@ func endpointSlice(
 		})
 	}
 	return built
+}
+
+// pemPair is a certificate and its key, in PEM.
+type pemPair struct {
+	certificate []byte
+	key         []byte
+}
+
+// suiteCertificate makes a certificate as the suite's
+// MustCreateSelfSignedCertSecret does, once, since an RSA key is slow to
+// make.
+var suiteCertificate = sync.OnceValue(func() pemPair {
+	const rsaBits = 2048
+	key, err := rsa.GenerateKey(rand.Reader, rsaBits)
+	if err != nil {
+		panic(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "default", Organization: []string{"Acme Co"}},
+		DNSNames:              []string{"*", "*.org", "*.wildcard.org"},
+		NotBefore:             epoch,
+		NotAfter:              epoch.AddDate(1, 0, 0),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	var encoded, encodedKey bytes.Buffer
+	if err := pem.Encode(&encoded, &pem.Block{Type: "CERTIFICATE", Bytes: certificate}); err != nil {
+		panic(err)
+	}
+	if err := pem.Encode(&encodedKey, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}); err != nil {
+		panic(err)
+	}
+	return pemPair{certificate: encoded.Bytes(), key: encodedKey.Bytes()}
+})
+
+// tlsSecret is a certificate Secret as the suite creates them.
+func tlsSecret(namespace, name string) *corev1.Secret {
+	pair := suiteCertificate()
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{corev1.TLSCertKey: pair.certificate, corev1.TLSPrivateKeyKey: pair.key},
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
@@ -647,6 +649,25 @@ func TestReconcileServesNoGatewayOfAClassItDoesNotAccept(t *testing.T) {
 	}
 }
 
+func TestReconcileLooksAgainForACertificateThatDoesNotResolve(t *testing.T) {
+	t.Parallel()
+
+	c := workloadClient(t, interceptor.Funcs{}, testGateway())
+	tr := &translation{attached: func(out *attach.Output) {
+		meta.SetStatusCondition(&out.Listeners[0].Conditions, condition(string(gatewayv1.ListenerConditionResolvedRefs),
+			metav1.ConditionFalse, string(gatewayv1.ListenerReasonInvalidCertificateRef)))
+	}}
+
+	if result := mustReconcileGateway(t, c, tr); result.RequeueAfter != certificatePoll {
+		t.Errorf("requeue after %s, want %s: secrets are not watched", result.RequeueAfter, certificatePoll)
+	}
+
+	tr.attached = nil
+	if result := mustReconcileGateway(t, c, tr); result.RequeueAfter != 0 {
+		t.Errorf("requeue after %s once the certificate resolves", result.RequeueAfter)
+	}
+}
+
 func TestReconcileReportsTheRulesCompileLeavesOut(t *testing.T) {
 	t.Parallel()
 
@@ -754,6 +775,131 @@ func TestReconcileTakesDownTheWorkloadWhenNothingIsServed(t *testing.T) {
 				t.Errorf("message = %q, want %q", programmed.Message, tt.message)
 			}
 		})
+	}
+}
+
+// a listener is programmed only where compile made something of its port and
+// did not say it left the listener out or narrowed it, whatever attach
+// thought of it
+func TestReconcileProgramsOnlyTheListenersCompileServed(t *testing.T) {
+	t.Parallel()
+
+	gateway := testGateway(func(gateway *gatewayv1.Gateway) {
+		gateway.Spec.Listeners = append(gateway.Spec.Listeners,
+			gatewayv1.Listener{Name: "narrowed", Port: 8081, Protocol: gatewayv1.HTTPProtocolType},
+			gatewayv1.Listener{Name: "https", Port: 8443, Protocol: gatewayv1.HTTPSProtocolType})
+	})
+	c := workloadClient(t, interceptor.Funcs{}, gateway)
+	compiled := compiledListener(testImage)
+	compiled.Spec.Listeners = append(compiled.Spec.Listeners,
+		praxisv1alpha1.Listener{Name: "port-8081", Port: 8081, FilterChains: []string{"routes"}})
+	compiled.Listeners["port-8081"] = compile.ListenerExtras{ServicePort: 8081}
+	compiled.UnservedListeners = []compile.UnservedListener{{Name: "narrowed", Message: "serves fewer hostnames"}}
+
+	mustReconcileGateway(t, c, &translation{compiled: compiled})
+	markReady(t, c)
+	assignAddress(t, c)
+	mustReconcileGateway(t, c, &translation{compiled: compiled})
+
+	stored := storedGateway(t, c)
+	requireCondition(t, stored.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed), metav1.ConditionTrue,
+		string(gatewayv1.GatewayReasonProgrammed), 1)
+	if len(stored.Status.Listeners) != 3 {
+		t.Fatalf("listeners = %+v, want three", stored.Status.Listeners)
+	}
+	http := stored.Status.Listeners[0]
+	requireCondition(t, http.Conditions, string(gatewayv1.ListenerConditionProgrammed),
+		metav1.ConditionTrue, string(gatewayv1.ListenerReasonProgrammed), 1)
+
+	// compile's own word, and nothing else about the listener changed
+	narrowed := stored.Status.Listeners[1]
+	programmed := requireCondition(t, narrowed.Conditions, string(gatewayv1.ListenerConditionProgrammed),
+		metav1.ConditionFalse, string(gatewayv1.ListenerReasonInvalid), 1)
+	if programmed.Message != "serves fewer hostnames" {
+		t.Errorf("narrowed message = %q, want compile's", programmed.Message)
+	}
+	requireCondition(t, narrowed.Conditions, string(gatewayv1.ListenerConditionAccepted), metav1.ConditionTrue,
+		string(gatewayv1.ListenerReasonAccepted), 1)
+	requireCondition(t, narrowed.Conditions, string(gatewayv1.ListenerConditionResolvedRefs), metav1.ConditionTrue,
+		string(gatewayv1.ListenerReasonResolvedRefs), 1)
+	if narrowed.AttachedRoutes != http.AttachedRoutes {
+		t.Errorf("narrowed attachedRoutes = %d, want attach's %d", narrowed.AttachedRoutes, http.AttachedRoutes)
+	}
+
+	https := requireCondition(t, stored.Status.Listeners[2].Conditions, string(gatewayv1.ListenerConditionProgrammed),
+		metav1.ConditionFalse, string(gatewayv1.ListenerReasonInvalid), 1)
+	if !strings.Contains(https.Message, "Nothing on port 8443 compiles") {
+		t.Errorf("https message = %q, want why port 8443 is not served", https.Message)
+	}
+}
+
+// tlsSecret is a kubernetes.io/tls Secret in the gateway's namespace.
+func tlsSecret(name string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{"tls.crt": []byte(name + " certificate"), "tls.key": []byte(name + " key")},
+	}
+}
+
+// what compile gives a gateway listening on 443 with a certificate for each of
+// two hostnames: an unprivileged container port, and the Gateway port for the
+// Service.
+func compiledHTTPS(image string) *compile.Output {
+	compiled := compiledListener(image)
+	compiled.Spec.Listeners = []praxisv1alpha1.Listener{{Name: "port-443", Port: 8443, FilterChains: []string{"routes"}}}
+	compiled.Listeners = map[string]compile.ListenerExtras{"port-443": {ServicePort: 443, Certificates: []compile.Certificate{
+		{Secret: ir.SecretRef{Namespace: testNamespace, Name: "a"}, ServerNames: []string{"a.example.com"}},
+		{Secret: ir.SecretRef{Namespace: testNamespace, Name: "b"}, ServerNames: []string{"b.example.com"}, Default: true},
+	}}}
+	return compiled
+}
+
+func TestReconcilePublishesAPrivilegedPortWithSeveralCertificates(t *testing.T) {
+	t.Parallel()
+
+	gateway := testGateway(func(gateway *gatewayv1.Gateway) {
+		gateway.Spec.Listeners = []gatewayv1.Listener{{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType}}
+	})
+	c := workloadClient(t, interceptor.Funcs{}, gateway, tlsSecret("a"), tlsSecret("b"))
+
+	result := mustReconcileGateway(t, c, &translation{compiled: compiledHTTPS(testImage)})
+
+	service := stored(t, c, &corev1.Service{}, testWorkloadKey)
+	if len(service.Spec.Ports) != 1 || service.Spec.Ports[0].Port != 443 ||
+		service.Spec.Ports[0].TargetPort.String() != "port-443" {
+		t.Errorf("service ports = %+v, want 443 to the named container port", service.Spec.Ports)
+	}
+	deploy := stored(t, c, &appsv1.Deployment{}, testWorkloadKey)
+	secrets := []string{}
+	for _, volume := range deploy.Spec.Template.Spec.Volumes {
+		if volume.Secret != nil {
+			secrets = append(secrets, volume.Secret.SecretName)
+		}
+	}
+	if !slices.Equal(secrets, []string{"a", "b"}) {
+		t.Errorf("mounted secrets = %v, want both certificates", secrets)
+	}
+	for _, obj := range published(t, c) {
+		if got := obj.GetLabels()[gatewayv1.GatewayNameLabelKey]; got != testGatewayKey.Name {
+			t.Errorf("%s gateway-name label = %q, want %q", objectKey(obj), got, testGatewayKey.Name)
+		}
+	}
+	requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonPending,
+		gatewayv1.ListenerReasonPending)
+	// the certificates are read only when praxis starts, so their secrets are
+	// looked at again for a change that has to roll the pods
+	if result.RequeueAfter != rotationPoll {
+		t.Errorf("requeue after %s, want %s", result.RequeueAfter, rotationPoll)
+	}
+
+	// and still are while the load balancer has yet to give an address
+	markReady(t, c)
+	result = mustReconcileGateway(t, c, &translation{compiled: compiledHTTPS(testImage)})
+	requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonAddressNotAssigned,
+		gatewayv1.ListenerReasonPending)
+	if result.RequeueAfter != rotationPoll {
+		t.Errorf("requeue after %s without an address, want %s", result.RequeueAfter, rotationPoll)
 	}
 }
 

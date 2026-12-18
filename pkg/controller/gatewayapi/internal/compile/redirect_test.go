@@ -8,9 +8,13 @@ import (
 	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 )
 
-// onePort serves rules through one listener on a port of a protocol
+// onePort serves rules through one listener on a port of a protocol, with a
+// certificate where it needs one
 func onePort(number int32, protocol ir.Protocol, rules ...ir.Rule) *ir.Gateway {
 	listener := ir.Listener{Name: "listener", Rules: rules}
+	if protocol == ir.ProtocolHTTPS {
+		listener.Certificate = &ir.SecretRef{Namespace: "certs", Name: "tls"}
+	}
 	return &ir.Gateway{Ports: []ir.Port{{Number: number, Protocol: protocol, Listeners: []ir.Listener{listener}}}}
 }
 
@@ -27,6 +31,7 @@ func TestRedirectLocations(t *testing.T) {
 	}{
 		{name: "the request's own", port: 80, protocol: ir.ProtocolHTTP, match: prefix("/"), want: "http://${host}${path}${query}"},
 		{name: "the listener's port", port: 8080, protocol: ir.ProtocolHTTP, match: prefix("/"), want: "http://${host}:8080${path}${query}"},
+		{name: "https on 443", port: 443, protocol: ir.ProtocolHTTPS, match: prefix("/"), want: "https://${host}${path}${query}"},
 		{
 			name: "a scheme brings its port", port: 8080, protocol: ir.ProtocolHTTP, match: prefix("/"),
 			redirect: ir.Redirect{Scheme: "https"}, want: "https://${host}${path}${query}",
@@ -78,7 +83,7 @@ func TestRedirectsAsGatewayAPI(t *testing.T) {
 	ports := []struct {
 		number   int32
 		protocol ir.Protocol
-	}{{80, ir.ProtocolHTTP}, {8080, ir.ProtocolHTTP}}
+	}{{80, ir.ProtocolHTTP}, {8080, ir.ProtocolHTTP}, {443, ir.ProtocolHTTPS}, {8443, ir.ProtocolHTTPS}}
 	matches := []ir.Match{prefix("/"), prefix("/a"), prefix("/a/"), exact("/a")}
 	replacements := []string{"", "/", "/x", "/x/", "/a"}
 	hosts := []string{"example.com", "Example.com:8080", "[fd00::1]:80", "a_b.example.", "10.0.0.1"}

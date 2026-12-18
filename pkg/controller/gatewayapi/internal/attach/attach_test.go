@@ -17,47 +17,89 @@ func simpleSameNamespace() *gatewayv1.HTTPRoute {
 		rule(backend("infra-backend-v1", 8080)))
 }
 
+// httpsBase is the four HTTPS listeners of the base Gateway, which overlap:
+// the one without a hostname takes every host.
+func httpsBase(resolved bool) []listenerWant {
+	names := []string{
+		"https", "https-with-hostname", "https-with-wildcard-hostname", "https-with-hostname-matching-wildcard",
+	}
+	listeners := make([]listenerWant, 0, len(names))
+	for _, name := range names {
+		listener := healthy(name, 0, overlapping)
+		if !resolved {
+			listener.conditions[1] = unresolvedListener(gatewayv1.ListenerReasonInvalidCertificateRef)
+		}
+		listeners = append(listeners, listener)
+	}
+	return listeners
+}
+
 func TestFirstScenario(t *testing.T) {
 	run(t, []scenario{
 		{
 			name:      "base manifests: same-namespace",
-			cluster:   conformanceBase(),
+			cluster:   conformanceBase().add(suiteSecrets()),
 			gateway:   "same-namespace",
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 0)},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
 			},
 		},
 		{
 			name:      "base manifests: all-namespaces",
-			cluster:   conformanceBase(),
+			cluster:   conformanceBase().add(suiteSecrets()),
 			gateway:   "all-namespaces",
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 0)},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
 			},
 		},
 		{
 			name:      "base manifests: backend-namespaces",
-			cluster:   conformanceBase(),
+			cluster:   conformanceBase().add(suiteSecrets()),
 			gateway:   "backend-namespaces",
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 0)},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
+			},
+		},
+		{
+			// the suite creates the Secret after the Gateway
+			name:      "base manifests: same-namespace-with-https-listener before its Secret exists",
+			cluster:   conformanceBase(),
+			gateway:   "same-namespace-with-https-listener",
+			accepted:  gatewayAcceptedWant,
+			listeners: httpsBase(false),
+			served:    nothingServed,
+		},
+		{
+			name:      "base manifests: same-namespace-with-https-listener once its Secret exists",
+			cluster:   conformanceBase().add(suiteSecrets()),
+			gateway:   "same-namespace-with-https-listener",
+			accepted:  gatewayAcceptedWant,
+			listeners: httpsBase(true),
+			served: func(*cluster) *ir.Gateway {
+				return &ir.Gateway{Ports: []ir.Port{port(443, ir.ProtocolHTTPS,
+					servedListener("https", "", infraCertificateRef),
+					servedListener("https-with-hostname", "second-example.org", infraCertificateRef),
+					servedListener("https-with-wildcard-hostname", "*.wildcard.org", infraCertificateRef),
+					servedListener("https-with-hostname-matching-wildcard", "fourth-example.wildcard.org",
+						infraCertificateRef),
+				)}}
 			},
 		},
 		{
 			name:      "HTTPRouteSimpleSameNamespace",
-			cluster:   conformanceBase().add(simpleSameNamespace()),
+			cluster:   conformanceBase().add(suiteSecrets(), simpleSameNamespace()),
 			gateway:   "same-namespace",
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "gateway-conformance-infra-test")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil,
 					servedRule(c.source(infraNS, "gateway-conformance-infra-test", 0), anyHost, everything,
 						forwardTo(group(1, infraV1...))),
 				))}}
@@ -67,7 +109,7 @@ func TestFirstScenario(t *testing.T) {
 }
 
 func TestMarkUnserved(t *testing.T) {
-	c := conformanceBase().add(simpleSameNamespace())
+	c := conformanceBase().add(suiteSecrets(), simpleSameNamespace())
 	in := c.input("same-namespace")
 	source := c.source(infraNS, "gateway-conformance-infra-test", 0)
 
@@ -80,7 +122,7 @@ func TestMarkUnserved(t *testing.T) {
 			namespace: infraNS, name: "gateway-conformance-infra-test",
 			parents: [][]want{{rejectedRoute(gatewayv1.RouteReasonUnsupportedValue), routeResolved}},
 		}})
-		requireServed(t, out, &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}})
+		requireServed(t, out, &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}})
 		message := out.Routes[0].Parents[0].Conditions[0].Message
 		if !strings.Contains(message, "Dropped Rule 0 on listener http: cannot be expressed") {
 			t.Errorf("Accepted message %q does not say which rule was dropped where", message)
@@ -110,7 +152,7 @@ func TestMarkUnserved(t *testing.T) {
 
 func TestRouteWithoutRules(t *testing.T) {
 	// the schema wants a rule, but nothing here may depend on that
-	c := conformanceBase().add(route(infraNS, "no-rules", parent("same-namespace")))
+	c := conformanceBase().add(suiteSecrets(), route(infraNS, "no-rules", parent("same-namespace")))
 	in := c.input("same-namespace")
 	out := mustAttach(t, in)
 	requireListeners(t, in, out, []listenerWant{healthy("http", 1)})
@@ -118,7 +160,7 @@ func TestRouteWithoutRules(t *testing.T) {
 }
 
 func TestAttachRefusesInput(t *testing.T) {
-	c := conformanceBase().add(simpleSameNamespace())
+	c := conformanceBase().add(suiteSecrets(), simpleSameNamespace())
 	valid := func() *Input { return c.input("same-namespace") }
 
 	cases := []struct {
@@ -138,6 +180,7 @@ func TestAttachRefusesInput(t *testing.T) {
 			in.Services = append(in.Services, in.Services[0].DeepCopy())
 			return in
 		}},
+		{name: "a nil Secret", input: func() *Input { in := valid(); in.Secrets = append(in.Secrets, nil); return in }},
 		{name: "a nil EndpointSlice", input: func() *Input {
 			in := valid()
 			in.EndpointSlices = append(in.EndpointSlices, nil)
@@ -156,7 +199,7 @@ func TestAttachRefusesInput(t *testing.T) {
 // the conditions this package writes leave lastTransitionTime to the
 // reconciler, which meta.SetStatusCondition stamps
 func TestConditionsCarryNoTransitionTime(t *testing.T) {
-	out := mustAttach(t, conformanceBase().add(simpleSameNamespace()).input("same-namespace"))
+	out := mustAttach(t, conformanceBase().add(suiteSecrets(), simpleSameNamespace()).input("same-namespace"))
 	conditions := append([]metav1.Condition{}, out.Conditions...)
 	for _, listenerStatus := range out.Listeners {
 		conditions = append(conditions, listenerStatus.Conditions...)
@@ -177,7 +220,7 @@ func TestConditionsCarryNoTransitionTime(t *testing.T) {
 func TestOrderIndependence(t *testing.T) {
 	const reorderings = 200
 
-	c := conformanceBase().add(simpleSameNamespace())
+	c := conformanceBase().add(suiteSecrets(), simpleSameNamespace())
 	for _, other := range []*cluster{multipleGateways(), serviceTypes(true)} {
 		for _, object := range other.routes {
 			c.add(object)

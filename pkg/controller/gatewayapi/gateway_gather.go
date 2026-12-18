@@ -27,7 +27,7 @@ type gathering struct {
 }
 
 // gather reads what attaching a gateway's routes takes: the routes that name
-// it and what they refer to. a referent that does not
+// it and what they and its listeners refer to. a referent that does not
 // exist is left out, which is how attach learns it is missing. everything is in
 // a fixed order, so the same cluster gives attach the same input.
 func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gateway) (*gathering, error) {
@@ -90,6 +90,18 @@ func (r *GatewayReconciler) gather(ctx context.Context, gateway *gatewayv1.Gatew
 	slices.SortFunc(input.EndpointSlices, func(a, b *discoveryv1.EndpointSlice) int {
 		return compareNames(client.ObjectKeyFromObject(a), client.ObjectKeyFromObject(b))
 	})
+
+	// read directly: secrets are never cached
+	for _, name := range sorted(gatewaySecrets(gateway), compareNames) {
+		var secret corev1.Secret
+		found, err := get(ctx, r.Client, name, &secret)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			input.Secrets = append(input.Secrets, &secret)
+		}
+	}
 
 	return found, nil
 }

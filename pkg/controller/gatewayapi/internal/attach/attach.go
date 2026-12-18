@@ -19,6 +19,7 @@ const (
 	kindGateway   gatewayv1.Kind  = "Gateway"
 	kindHTTPRoute gatewayv1.Kind  = "HTTPRoute"
 	kindService   gatewayv1.Kind  = "Service"
+	kindSecret    gatewayv1.Kind  = "Secret"
 	groupCore     gatewayv1.Group = ""
 )
 
@@ -28,6 +29,7 @@ type world struct {
 	namespaces     map[types.NamespacedName]*corev1.Namespace
 	services       map[types.NamespacedName]*corev1.Service
 	endpointSlices map[types.NamespacedName][]*discoveryv1.EndpointSlice
+	secrets        map[types.NamespacedName]*corev1.Secret
 }
 
 // Attach decides what the Gateway serves and what it and its routes report.
@@ -94,6 +96,9 @@ func index(in *Input) (*world, error) {
 	if indexed.services, err = byName("Service", in.Services); err != nil {
 		return nil, err
 	}
+	if indexed.secrets, err = byName("Secret", in.Secrets); err != nil {
+		return nil, err
+	}
 	if _, err = byName("EndpointSlice", in.EndpointSlices); err != nil {
 		return nil, err
 	}
@@ -150,8 +155,9 @@ func serve(listeners []*listenerState, routes []*routeState) *ir.Gateway {
 		}
 
 		served := ir.Listener{
-			Name:     string(listener.spec.Name),
-			Hostname: listener.hostname,
+			Name:        string(listener.spec.Name),
+			Hostname:    listener.hostname,
+			Certificate: listener.certificate,
 		}
 		for _, route := range ranked {
 			if route.attachedTo(listener) {

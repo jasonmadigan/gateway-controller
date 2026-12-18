@@ -42,6 +42,7 @@ var (
 		string(gatewayv1.ListenerConditionProgrammed),
 		string(gatewayv1.ListenerConditionResolvedRefs),
 		string(gatewayv1.ListenerConditionConflicted),
+		string(gatewayv1.ListenerConditionOverlappingTLSConfig),
 	)
 )
 
@@ -143,9 +144,10 @@ func setRefusedStatus(gateway *gatewayv1.Gateway, message string) {
 	gateway.Status.Listeners = listeners
 }
 
-// unservedListeners says why each listener that is not served is not: attach
-// left it out or compile made nothing of its port. compiled is nil when
-// compile did not run, and then only attach has a say.
+// unservedListeners says why each listener that is not served, or not served
+// as Gateway API defines it, is not: attach left it out, compile made nothing
+// of its port, or compile said so. compiled is nil when compile did not run,
+// and then only attach has a say.
 func unservedListeners(attached *attach.Output, compiled *compile.Output) map[gatewayv1.SectionName]string {
 	ports := map[gatewayv1.SectionName]int32{}
 	if attached.Gateway != nil {
@@ -173,6 +175,14 @@ func unservedListeners(attached *attach.Output, compiled *compile.Output) map[ga
 			unserved[name] = fmt.Sprintf("Nothing on port %d compiles to Praxis configuration, so the listener is not served", port)
 		}
 	}
+	// compile's word on a listener it left out or narrowed is the more exact
+	if compiled != nil {
+		for _, listener := range compiled.UnservedListeners {
+			if _, known := ports[gatewayv1.SectionName(listener.Name)]; known {
+				unserved[gatewayv1.SectionName(listener.Name)] = listener.Message
+			}
+		}
+	}
 	return unserved
 }
 
@@ -183,6 +193,8 @@ func leftOutByAttach(attached *attach.Output, listener *gatewayv1.ListenerStatus
 		return "The listener is not valid, so it is not served"
 	case !meta.IsStatusConditionTrue(attached.Conditions, string(gatewayv1.GatewayConditionAccepted)):
 		return "The Gateway is not accepted, so the listener is not served"
+	case meta.IsStatusConditionFalse(listener.Conditions, string(gatewayv1.ListenerConditionResolvedRefs)):
+		return "The listener's certificate does not resolve, so it is not served"
 	}
 	return "The listener is not served"
 }

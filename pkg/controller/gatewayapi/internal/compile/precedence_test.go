@@ -406,8 +406,8 @@ func TestMarkerLimit(t *testing.T) {
 			t.Parallel()
 
 			out := mustCompile(t, tt.gw, maxMarkers)
-			if len(out.Unserved) > 0 {
-				t.Errorf("left out %+v", out.Unserved)
+			if len(out.Unserved) > 0 || len(out.UnservedListeners) > 0 {
+				t.Errorf("left out %+v and listeners %+v", out.Unserved, out.UnservedListeners)
 			}
 			filters := pipelineOf(t, out, 80)
 			for _, sent := range tt.sent {

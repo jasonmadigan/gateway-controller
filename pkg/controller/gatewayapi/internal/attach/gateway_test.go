@@ -24,7 +24,20 @@ func withoutRouteKinds(name string, conditions ...want) listenerWant {
 	return listenerWant{name: name, kinds: []gatewayv1.RouteGroupKind{}, conditions: conditions}
 }
 
+// secretGateway is a Gateway of the gateway-secret-* tests: one HTTPS
+// listener taking routes from all namespaces, with the certificate in the
+// web backend namespace.
+func secretGateway(name string, listeners ...gatewayv1.Listener) *gatewayv1.Gateway {
+	return gateway(name, append([]gatewayv1.Listener{
+		listener("https", gatewayv1.HTTPSProtocolType, 443, gatewayv1.NamespacesFromAll,
+			certificateRef(webCertificate, webNS)),
+	}, listeners...)...)
+}
+
 func TestGatewayConformance(t *testing.T) {
+	addListener := gateway("gateway-add-listener",
+		listener("https", gatewayv1.HTTPSProtocolType, 443, gatewayv1.Hostname("secure.test.com"),
+			gatewayv1.NamespacesFromAll, certificateRef(infraCertificate, infraNS)))
 	removeListener := gateway("gateway-remove-listener",
 		listener("https", gatewayv1.HTTPSProtocolType, 443, gatewayv1.Hostname("secure.test.com"),
 			gatewayv1.NamespacesFromAll, certificateRef(infraCertificate, infraNS)),
@@ -37,7 +50,7 @@ func TestGatewayConformance(t *testing.T) {
 	run(t, []scenario{
 		{
 			name: "GatewayListenerUnsupportedProtocol/no listener accepted",
-			cluster: conformanceBase().add(gateway("gateway-only-unsupported-protocols",
+			cluster: conformanceBase().add(suiteSecrets(), gateway("gateway-only-unsupported-protocols",
 				listener("invalid", "INVALID", 1111))),
 			gateway:  "gateway-only-unsupported-protocols",
 			accepted: fails(gatewayv1.GatewayConditionAccepted, gatewayv1.GatewayReasonListenersNotValid),
@@ -47,7 +60,7 @@ func TestGatewayConformance(t *testing.T) {
 		},
 		{
 			name: "GatewayListenerUnsupportedProtocol/one listener accepted",
-			cluster: conformanceBase().add(gateway("gateway-supported-and-unsupported-protocols",
+			cluster: conformanceBase().add(suiteSecrets(), gateway("gateway-supported-and-unsupported-protocols",
 				listener("http", gatewayv1.HTTPProtocolType, 80),
 				listener("invalid", "INVALID", 1111))),
 			gateway:  "gateway-supported-and-unsupported-protocols",
@@ -58,24 +71,24 @@ func TestGatewayConformance(t *testing.T) {
 					refusedListener(gatewayv1.ListenerReasonUnsupportedProtocol), listenerResolved, notConflicted),
 			},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
 			},
 		},
 		{
 			name: "GatewayInvalidRouteKind/only an invalid kind",
-			cluster: conformanceBase().add(gateway("gateway-only-invalid-route-kind",
+			cluster: conformanceBase().add(suiteSecrets(), gateway("gateway-only-invalid-route-kind",
 				listener("http", gatewayv1.HTTPProtocolType, 80, gatewayv1.NamespacesFromAll, routeKind("InvalidRoute")))),
 			gateway:  "gateway-only-invalid-route-kind",
 			accepted: gatewayAcceptedWant,
 			listeners: []listenerWant{withoutRouteKinds("http",
 				listenerAccepted, unresolvedListener(gatewayv1.ListenerReasonInvalidRouteKinds), notConflicted)},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
 			},
 		},
 		{
 			name: "GatewayInvalidRouteKind/an invalid kind beside HTTPRoute",
-			cluster: conformanceBase().add(gateway("gateway-supported-and-invalid-route-kind",
+			cluster: conformanceBase().add(suiteSecrets(), gateway("gateway-supported-and-invalid-route-kind",
 				listener("http", gatewayv1.HTTPProtocolType, 80, gatewayv1.NamespacesFromAll,
 					routeKind("InvalidRoute"), routeKind("HTTPRoute")))),
 			gateway:  "gateway-supported-and-invalid-route-kind",
@@ -87,36 +100,80 @@ func TestGatewayConformance(t *testing.T) {
 				},
 			}},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
+			},
+		},
+		invalidCertificate("GatewayInvalidTLSConfiguration/a Secret that does not exist",
+			certificateRef("nonexistent-certificate", "")),
+		invalidCertificate("GatewayInvalidTLSConfiguration/an unsupported group", gatewayv1.SecretObjectReference{
+			Group: new(gatewayv1.Group("wrong.group.company.io")), Kind: new(gatewayv1.Kind("Secret")),
+			Name: infraCertificate,
+		}),
+		invalidCertificate("GatewayInvalidTLSConfiguration/an unsupported kind", gatewayv1.SecretObjectReference{
+			Group: new(gatewayv1.Group("")), Kind: new(gatewayv1.Kind("WrongKind")), Name: infraCertificate,
+		}),
+		invalidCertificate("GatewayInvalidTLSConfiguration/a malformed Secret", certificateRef("malformed-certificate", "")),
+		{
+			name:      "GatewayModifyListeners/before a listener is added",
+			cluster:   conformanceBase().add(suiteSecrets(), addListener, modifiedListenersRoute("http-route-1", addListener)),
+			gateway:   "gateway-add-listener",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("https", 1)},
+			routes:    []routeWant{accepted(infraNS, "http-route-1")},
+			served: func(c *cluster) *ir.Gateway {
+				return &ir.Gateway{Ports: []ir.Port{port(443, ir.ProtocolHTTPS,
+					servedListener("https", "secure.test.com", infraCertificateRef, servedRule(
+						c.source(infraNS, "http-route-1", 0), []string{"secure.test.com"}, everything,
+						forwardTo(group(1, infraV1...)))),
+				)}}
+			},
+		},
+		{
+			name: "GatewayModifyListeners/after a listener is added",
+			cluster: conformanceBase().add(suiteSecrets(), modifiedListenersRoute("http-route-1", addListener),
+				bumped(addListener, addListener.Spec.Listeners[0], listener("http", gatewayv1.HTTPProtocolType, 80,
+					gatewayv1.Hostname("data.test.com"), gatewayv1.NamespacesFromAll))),
+			gateway:   "gateway-add-listener",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("https", 1), healthy("http", 1)},
+			routes:    []routeWant{accepted(infraNS, "http-route-1")},
+			served: func(c *cluster) *ir.Gateway {
+				source := c.source(infraNS, "http-route-1", 0)
+				return &ir.Gateway{Ports: []ir.Port{
+					port(80, ir.ProtocolHTTP, servedListener("http", "data.test.com", nil, servedRule(
+						source, []string{"data.test.com"}, everything, forwardTo(group(1, infraV1...))))),
+					port(443, ir.ProtocolHTTPS, servedListener("https", "secure.test.com", infraCertificateRef, servedRule(
+						source, []string{"secure.test.com"}, everything, forwardTo(group(1, infraV1...))))),
+				}}
 			},
 		},
 		{
 			name: "GatewayModifyListeners/after a listener is removed",
-			cluster: conformanceBase().add(modifiedListenersRoute("http-route-2", removeListener),
+			cluster: conformanceBase().add(suiteSecrets(), modifiedListenersRoute("http-route-2", removeListener),
 				bumped(removeListener, removeListener.Spec.Listeners[1])),
 			gateway:   "gateway-remove-listener",
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "http-route-2")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", servedRule(
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil, servedRule(
 					c.source(infraNS, "http-route-2", 0), anyHost, everything, forwardTo(group(1, infraV1...)))))}}
 			},
 		},
 		{
 			name: "GatewayNameMaximumLength",
-			cluster: conformanceBase().add(gateway(longName,
+			cluster: conformanceBase().add(suiteSecrets(), gateway(longName,
 				listener("http", gatewayv1.HTTPProtocolType, 80))),
 			gateway:   longName,
 			accepted:  gatewayAcceptedWant,
 			listeners: []listenerWant{healthy("http", 0)},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
 			},
 		},
 		{
 			name: "GatewayObservedGenerationBump/after a listener is added",
-			cluster: conformanceBase().add(bumped(generationBump, generationBump.Spec.Listeners[0],
+			cluster: conformanceBase().add(suiteSecrets(), bumped(generationBump, generationBump.Spec.Listeners[0],
 				listener("alternate", gatewayv1.HTTPProtocolType, 80, gatewayv1.Hostname("foo.com"),
 					gatewayv1.NamespacesFromAll))),
 			gateway:   "gateway-observed-generation-bump",
@@ -124,14 +181,14 @@ func TestGatewayConformance(t *testing.T) {
 			listeners: []listenerWant{healthy("http", 0), healthy("alternate", 0)},
 			served: func(*cluster) *ir.Gateway {
 				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP,
-					servedListener("http", "bar.com"), servedListener("alternate", "foo.com"))}}
+					servedListener("http", "bar.com", nil), servedListener("alternate", "foo.com", nil))}}
 			},
 		},
 		{
 			// what this package reports is only ever its own condition
 			// types; merging them beside others' is the reconciler's
 			name: "GatewayPreserveForeignConditions/after the generation bump",
-			cluster: conformanceBase().add(bumped(gateway("gateway-preserve-foreign-conditions"),
+			cluster: conformanceBase().add(suiteSecrets(), bumped(gateway("gateway-preserve-foreign-conditions"),
 				listener("http", gatewayv1.HTTPProtocolType, 80, gatewayv1.NamespacesFromSame,
 					gatewayv1.Hostname("second.example.com")))),
 			gateway:   "gateway-preserve-foreign-conditions",
@@ -139,12 +196,30 @@ func TestGatewayConformance(t *testing.T) {
 			listeners: []listenerWant{healthy("http", 0)},
 			served: func(*cluster) *ir.Gateway {
 				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP,
-					servedListener("http", "second.example.com"))}}
+					servedListener("http", "second.example.com", nil))}}
 			},
 		},
 		{
+			name: "GatewaySecretMissingReferenceGrant",
+			cluster: conformanceBase().add(suiteSecrets(), secretGateway("gateway-secret-missing-reference-grant",
+				listener("https-nonexistent-secret", gatewayv1.HTTPSProtocolType, 443,
+					gatewayv1.Hostname("nonexistent.example.com"), gatewayv1.NamespacesFromAll,
+					certificateRef("nonexistent-certificate", webNS)))),
+			gateway:  "gateway-secret-missing-reference-grant",
+			accepted: gatewayAcceptedWant,
+			listeners: []listenerWant{
+				{name: "https", kinds: httpRouteKinds, conditions: []want{
+					listenerAccepted, unresolvedListener(gatewayv1.ListenerReasonRefNotPermitted), notConflicted, overlapping,
+				}},
+				{name: "https-nonexistent-secret", kinds: httpRouteKinds, conditions: []want{
+					listenerAccepted, unresolvedListener(gatewayv1.ListenerReasonRefNotPermitted), notConflicted, overlapping,
+				}},
+			},
+			served: nothingServed,
+		},
+		{
 			name: "GatewayWithAttachedRoutes/one route",
-			cluster: conformanceBase().add(
+			cluster: conformanceBase().add(suiteSecrets(),
 				gateway("gateway-with-one-attached-route",
 					listener("http", gatewayv1.HTTPProtocolType, 80, routeKind("HTTPRoute"), selectInfra)),
 				route(infraNS, "http-route-1", parent("gateway-with-one-attached-route", gatewayv1.Namespace(infraNS)),
@@ -154,13 +229,13 @@ func TestGatewayConformance(t *testing.T) {
 			listeners: []listenerWant{healthy("http", 1)},
 			routes:    []routeWant{accepted(infraNS, "http-route-1")},
 			served: func(c *cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", servedRule(
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil, servedRule(
 					c.source(infraNS, "http-route-1", 0), anyHost, everything, forwardTo(group(1, infraV1...)))))}}
 			},
 		},
 		{
 			name: "GatewayWithAttachedRoutes/two routes and one not accepted",
-			cluster: conformanceBase().add(
+			cluster: conformanceBase().add(suiteSecrets(),
 				gateway("gateway-with-two-attached-routes", listener("http", gatewayv1.HTTPProtocolType, 80,
 					gatewayv1.Hostname("foo.example.com"), routeKind("HTTPRoute"), selectInfra)),
 				route(infraNS, "http-route-2", parent("gateway-with-two-attached-routes", gatewayv1.Namespace(infraNS)),
@@ -182,13 +257,68 @@ func TestGatewayConformance(t *testing.T) {
 			},
 			served: func(c *cluster) *ir.Gateway {
 				fooExample := []string{"foo.example.com"}
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "foo.example.com",
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "foo.example.com", nil,
 					servedRule(c.source(infraNS, "http-route-2", 0), fooExample, everything, forwardTo(group(1, infraV1...))),
 					servedRule(c.source(infraNS, "http-route-3", 0), fooExample, everything, forwardTo(group(1, infraV1...))),
 				))}}
 			},
 		},
+		{
+			// attachment does not wait on the listener: the route is
+			// accepted and counted although nothing is served
+			name: "GatewayWithAttachedRoutes/an unresolved route on an unresolved listener",
+			cluster: conformanceBase().add(suiteSecrets(),
+				gateway("unresolved-gateway-with-one-attached-unresolved-route",
+					listener("tls", gatewayv1.HTTPSProtocolType, 443, routeKind("HTTPRoute"), selectInfra,
+						certificateRef("does-not-exist", ""))),
+				route(infraNS, "http-route-4", parent("unresolved-gateway-with-one-attached-unresolved-route",
+					gatewayv1.Namespace(infraNS), gatewayv1.SectionName("tls")),
+					rule(backend("does-not-exist", 8080)))),
+			gateway:  "unresolved-gateway-with-one-attached-unresolved-route",
+			accepted: gatewayAcceptedWant,
+			listeners: []listenerWant{{
+				name: "tls", kinds: httpRouteKinds, attached: 1,
+				conditions: []want{
+					listenerAccepted, unresolvedListener(gatewayv1.ListenerReasonInvalidCertificateRef), notConflicted,
+				},
+			}},
+			routes: []routeWant{{namespace: infraNS, name: "http-route-4", parents: [][]want{{
+				routeAccepted, unresolvedRoute(gatewayv1.RouteReasonBackendNotFound),
+			}}}},
+			served: nothingServed,
+		},
 	})
+}
+
+// invalidCertificate is a gateway-invalid-tls-configuration Gateway, with
+// the malformed Secret that test creates.
+func invalidCertificate(name string, ref gatewayv1.SecretObjectReference) scenario {
+	return scenario{
+		name: name,
+		cluster: conformanceBase().add(suiteSecrets(), malformedSecret(), gateway("gateway-certificate",
+			listener("https", gatewayv1.HTTPSProtocolType, 443, gatewayv1.NamespacesFromAll, ref))),
+		gateway:  "gateway-certificate",
+		accepted: gatewayAcceptedWant,
+		listeners: []listenerWant{{
+			name: "https", kinds: httpRouteKinds,
+			conditions: []want{
+				listenerAccepted, unresolvedListener(gatewayv1.ListenerReasonInvalidCertificateRef), notConflicted,
+			},
+		}},
+		served: nothingServed,
+	}
+}
+
+// malformedSecret holds "Hello world" for both certificate and key.
+func malformedSecret() *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: infraNS, Name: "malformed-certificate"},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       []byte("Hello world\n"),
+			corev1.TLSPrivateKeyKey: []byte("Hello world\n"),
+		},
+	}
 }
 
 // modifiedListenersRoute is a route of gateway-modify-listeners.yaml.

@@ -250,7 +250,7 @@ func oracleRedirect(redirect *ir.Redirect, matched ir.PathMatch, port *ir.Port, 
 	}
 	scheme := redirect.Scheme
 	if scheme == "" {
-		scheme = map[ir.Protocol]string{ir.ProtocolHTTP: "http"}[port.Protocol]
+		scheme = map[ir.Protocol]string{ir.ProtocolHTTP: "http", ir.ProtocolHTTPS: "https"}[port.Protocol]
 	}
 	host := redirect.Hostname
 	if host == "" {

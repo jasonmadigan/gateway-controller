@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"slices"
 	"strings"
 
@@ -27,20 +28,28 @@ type Workload struct {
 	Labels    map[string]string // pod labels, which the Deployment and Service select on
 	Spec      *praxisv1alpha1.ProxySpec
 
-	ServicePorts map[string]int32  // Service port by listener name, where it is not the listener's own port
-	ExtraLabels  map[string]string // added to the metadata of every published object, never to a selector
-	DrainOnStop  bool              // a stopping pod keeps accepting connections for preStopWaitSeconds before Praxis stops, until its endpoints are gone
+	ServicePorts map[string]int32                 // Service port by listener name, where it is not the listener's own port
+	Certificates map[string][]ListenerCertificate // by listener name, served in place of the listener's spec TLS; several on a listener need RollOnlyForStartupSettings
+	ExtraLabels  map[string]string                // added to the metadata of every published object, never to a selector
+	DrainOnStop  bool                             // a stopping pod keeps accepting connections for preStopWaitSeconds before Praxis stops, until its endpoints are gone
 
 	// RollOnlyForStartupSettings has the startup revision hash what Praxis applies only when it starts: each rendered listener as it
-	// is bound, without its filter chains, whether the chains it runs hold a compression filter and the rendered admin, logging
-	// and telemetry blocks, besides the image, environment, identity and token projections. A change to the chains a listener
-	// runs or to the insecure options then reloads in place. Off, the startup revision is the one a Proxy has:
-	// computeStartupRevision of the spec, which hashes its listeners, admin and insecure options whole, and its logging and
-	// telemetry.
+	// is bound, without its filter chains, whether the chains it runs hold a compression filter, the rendered admin, logging and
+	// telemetry blocks and the content of a listener's several certificates, besides the image, environment, identity and token
+	// projections. A change to the chains a listener runs or to the insecure options then reloads in place. Off, the startup
+	// revision is the one a Proxy has: computeStartupRevision of the spec, which hashes its listeners, admin and insecure options
+	// whole, and its logging and telemetry.
 	RollOnlyForStartupSettings bool
 	// KeepRolloutRestart keeps the kubectl.kubernetes.io/restartedAt stamp kubectl rollout restart puts on the pod template when
 	// the publisher rewrites the template, so a restart rolls the pods. Off, the rewrite drops the stamp, as for a Proxy.
 	KeepRolloutRestart bool
+}
+
+// ListenerCertificate is one certificate a listener serves, from a same-namespace kubernetes.io/tls Secret.
+type ListenerCertificate struct {
+	SecretName  string
+	ServerNames []string // with several certificates, the SNI names it serves, required unless it is the default; unused for a lone one
+	Default     bool     // with several certificates, served when no server name matches; at most one may be
 }
 
 // Validate reports why the workload cannot be published; it is empty when it can.
@@ -49,6 +58,7 @@ func (w *Workload) Validate() []string {
 		return []string{"spec: required"}
 	}
 	findings := append(validateProxySpec(w.Spec), w.servicePortFindings()...)
+	findings = append(findings, w.certificateFindings()...)
 	return append(findings, w.extraLabelFindings()...)
 }
 
@@ -90,6 +100,185 @@ func (w *Workload) servicePortFindings() []string {
 		}
 	}
 	return findings
+}
+
+// listenerCertificates returns the certificates a listener serves: the workload's where it sets them, else the one its spec TLS names.
+func (w *Workload) listenerCertificates(listener *praxisv1alpha1.Listener) []ListenerCertificate {
+	if certificates := w.Certificates[listener.Name]; len(certificates) > 0 {
+		return certificates
+	}
+	if listener.TLS == nil {
+		return nil
+	}
+	return []ListenerCertificate{{SecretName: listener.TLS.CertificateRef.Name}}
+}
+
+// certificateMount returns the volume and directory of certificate i of a listener's n; a lone one is mounted as the spec TLS
+// always was, and the cert- prefix keeps several clear of every tls- volume whatever the listener names.
+func certificateMount(listener string, i, n int) (volume, dir string) {
+	if n == 1 {
+		return "tls-" + listener, fmt.Sprintf("%s/%s", tlsMountPrefix, listener)
+	}
+	return fmt.Sprintf("cert-%s-%d", listener, i), fmt.Sprintf("%s/%s/%d", tlsMountPrefix, listener, i)
+}
+
+// listenerSecret is a Secret a listener mounts a certificate from.
+type listenerSecret struct {
+	listener *praxisv1alpha1.Listener
+	secret   string
+}
+
+// certificateSecrets returns the Secrets each listener mounts certificates from, each once per listener.
+func (w *Workload) certificateSecrets() []listenerSecret {
+	var secrets []listenerSecret
+	for i := range w.Spec.Listeners {
+		listener := &w.Spec.Listeners[i]
+		seen := map[string]bool{}
+		for _, certificate := range w.listenerCertificates(listener) {
+			if !seen[certificate.SecretName] {
+				seen[certificate.SecretName] = true
+				secrets = append(secrets, listenerSecret{listener: listener, secret: certificate.SecretName})
+			}
+		}
+	}
+	return secrets
+}
+
+// certificateFindings reports certificates set for no listener, and lists of certificates Praxis would refuse.
+func (w *Workload) certificateFindings() []string {
+	if len(w.Certificates) == 0 {
+		return nil
+	}
+	var findings []string
+	listeners := make(map[string]bool, len(w.Spec.Listeners))
+	for i := range w.Spec.Listeners {
+		name := w.Spec.Listeners[i].Name
+		listeners[name] = true
+		findings = append(findings, certificateListFindings(name, w.Certificates[name])...)
+		if len(w.Certificates[name]) > 1 && !w.RollOnlyForStartupSettings {
+			findings = append(findings, fmt.Sprintf("listener %q: several certificates need RollOnlyForStartupSettings, "+
+				"as Praxis applies them only when it starts", name))
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(w.Certificates)) {
+		if !listeners[name] {
+			findings = append(findings, fmt.Sprintf("certificates for %q: no such listener", name))
+		}
+	}
+	return findings
+}
+
+// certificateListFindings reports a certificate without a Secret and, among several, what Praxis refuses: two defaults, server
+// names missing from one that is not the default, and the server names serverNameFindings reports.
+func certificateListFindings(listener string, certificates []ListenerCertificate) []string {
+	var findings []string
+	for i, certificate := range certificates {
+		if certificate.SecretName == "" {
+			findings = append(findings, fmt.Sprintf("listener %q: certificate %d names no secret", listener, i))
+		}
+	}
+	if len(certificates) <= 1 {
+		return findings
+	}
+	defaults := 0
+	for _, certificate := range certificates {
+		switch {
+		case certificate.Default:
+			defaults++
+		case len(certificate.ServerNames) == 0:
+			findings = append(findings, fmt.Sprintf("listener %q: the certificate from secret %q needs server names, as it is not the default", listener, certificate.SecretName))
+		}
+	}
+	if defaults > 1 {
+		findings = append(findings, fmt.Sprintf("listener %q: %d certificates are the default, and at most one may be", listener, defaults))
+	}
+	return append(findings, serverNameFindings(listener, certificates)...)
+}
+
+// serverNameFindings reports the server names of several certificates Praxis refuses to load, and those listed twice, which it
+// refuses only at startup.
+func serverNameFindings(listener string, certificates []ListenerCertificate) []string {
+	var findings []string
+	refused, listed, duplicated := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, certificate := range certificates {
+		for _, serverName := range certificate.ServerNames {
+			if problem := serverNameProblem(serverName); problem != "" {
+				if !refused[serverName] {
+					refused[serverName] = true
+					findings = append(findings, fmt.Sprintf("listener %q: server name %q: %s", listener, serverName, problem))
+				}
+				continue
+			}
+			// praxis compares names ignoring ascii case, and a name it accepts is ascii
+			name := strings.ToLower(serverName)
+			if listed[name] && !duplicated[name] {
+				duplicated[name] = true
+				findings = append(findings, fmt.Sprintf("listener %q: server name %q is listed more than once", listener, serverName))
+			}
+			listed[name] = true
+		}
+	}
+	return findings
+}
+
+// serverNameProblem returns why Praxis refuses a certificate's server name, in its words, or "" when it accepts the name: it
+// ports validate_pattern for single-label wildcards from crates/tls/src/sni_match.rs, with the sni_name.rs and dns.rs checks
+// it runs first, in their order.
+func serverNameProblem(name string) string {
+	const (
+		maxNameLength     = 253
+		minWildcardLabels = 3
+	)
+	switch {
+	case name == "":
+		return "must not be empty"
+	case len(name) > maxNameLength:
+		return "exceeds 253 characters"
+	case name == "*":
+		return "wildcard requires a domain suffix"
+	}
+	hostname := strings.TrimPrefix(name, "*.")
+	if net.ParseIP(hostname) != nil {
+		return "must be a hostname, not an IP address"
+	}
+	if strings.Contains(hostname, "*") {
+		return "wildcard is only permitted as the complete leftmost label"
+	}
+	for label := range strings.SplitSeq(hostname, ".") {
+		if problem := dnsLabelProblem(label); problem != "" {
+			return problem
+		}
+	}
+	if strings.HasPrefix(name, "*.") && strings.Count(name, ".")+1 < minWildcardLabels {
+		return "wildcard requires at least 3 labels (e.g. *.example.com)"
+	}
+	return ""
+}
+
+// dnsLabelProblem returns why Praxis refuses a DNS label, in its words, or "" when it accepts it: validate_dns_label in
+// crates/tls/src/dns.rs.
+func dnsLabelProblem(label string) string {
+	const maxLabelLength = 63
+	switch {
+	case label == "":
+		return "label is empty"
+	case len(label) > maxLabelLength:
+		return "label exceeds 63 characters"
+	}
+	for i := range len(label) {
+		if !dnsLabelByte(label[i]) {
+			return "contains invalid characters"
+		}
+	}
+	if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+		return "label must not start or end with a hyphen"
+	}
+	return ""
+}
+
+// dnsLabelByte reports whether a DNS label may hold the byte: an ascii letter, digit or hyphen.
+func dnsLabelByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-'
 }
 
 // extraLabelFindings reports the extra labels the API server would refuse on every write.
@@ -282,7 +471,8 @@ func (r *WorkloadPublisher) ServiceFamilyConflict(ctx context.Context, workload 
 // ConfigMaps of a superseded mount layout once the Deployment has rolled out; writes the Service. It stops at the first failure.
 func (r *WorkloadPublisher) Publish(ctx context.Context, workload *Workload, rendered *RenderedWorkload) (PublishResult, error) {
 	config := rendered.config
-	startupRevision, err := r.startupRevision(workload, rendered)
+	// computed first, so a failed read of a certificate leaves nothing published
+	startupRevision, err := r.startupRevision(ctx, workload, rendered)
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -357,7 +547,7 @@ func rolloutStalled(deploy *appsv1.Deployment) bool {
 
 // Readiness reads how far the published Deployment has rolled out to what Render rendered.
 func (r *WorkloadPublisher) Readiness(ctx context.Context, workload *Workload, rendered *RenderedWorkload) (WorkloadReadiness, error) {
-	return r.readiness(ctx, workload, func() (string, error) { return r.startupRevision(workload, rendered) })
+	return r.readiness(ctx, workload, func() (string, error) { return r.startupRevision(ctx, workload, rendered) })
 }
 
 // readiness reads how far the published Deployment has rolled out to the startup revision startup returns, which it asks for
@@ -401,11 +591,30 @@ func (r *WorkloadPublisher) readiness(ctx context.Context, workload *Workload, s
 
 // startupRevision hashes the settings that need a Praxis restart: the spec's, as computeStartupRevision hashes them, unless the
 // workload rolls only for startup settings. Then it hashes what Praxis reads only when it starts: the startup part of the
-// rendered config, its image and environment, and the pod's identity and token projections.
-func (r *WorkloadPublisher) startupRevision(workload *Workload, rendered *RenderedWorkload) (string, error) {
+// rendered config, the content of each certificate on a listener with several, whose files it never re-reads, its image and
+// environment, and the pod's identity and token projections.
+func (r *WorkloadPublisher) startupRevision(ctx context.Context, workload *Workload, rendered *RenderedWorkload) (string, error) {
 	if !workload.RollOnlyForStartupSettings {
 		return startupRevisionWithTokens(workload.Spec, rendered.config.TokenProjections)
 	}
-	return computeRevision(rendered.config.Startup, workload.Spec.Image, workload.Spec.SecretEnv,
+	contents := map[string][][]byte{}
+	for i := range workload.Spec.Listeners {
+		certificates := workload.listenerCertificates(&workload.Spec.Listeners[i])
+		if len(certificates) <= 1 {
+			continue
+		}
+		for _, certificate := range certificates {
+			if _, read := contents[certificate.SecretName]; read {
+				continue
+			}
+			secret := &corev1.Secret{}
+			key := client.ObjectKey{Namespace: workload.Namespace, Name: certificate.SecretName}
+			if err := r.APIReader.Get(ctx, key, secret); err != nil {
+				return "", fmt.Errorf("get TLS certificate secret %q: %w", certificate.SecretName, err)
+			}
+			contents[certificate.SecretName] = [][]byte{secret.Data[tlsCertificateKey], secret.Data[tlsPrivateKeyKey]}
+		}
+	}
+	return computeRevision(rendered.config.Startup, contents, workload.Spec.Image, workload.Spec.SecretEnv,
 		workload.Spec.ServiceAccountName, rendered.config.TokenProjections)
 }

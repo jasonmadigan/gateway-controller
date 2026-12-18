@@ -3,6 +3,7 @@ package gatewayapi
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -89,7 +90,7 @@ func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) *prax
 }
 
 // setExtras puts on the workload what a gateway's has beyond a proxy's: per
-// listener the Service port compile chose, the
+// listener the Service port and the certificates compile chose, the
 // gateway-name label when the name fits a label value, pods that go on
 // accepting while they stop, so a rollout refuses no connection, pods that
 // roll only for what praxis cannot reload, and a kubectl rollout restart kept.
@@ -114,5 +115,32 @@ func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map
 			}
 			workload.ServicePorts[listener.Name] = extra.ServicePort
 		}
+
+		certificates := make([]praxis.ListenerCertificate, 0, len(extra.Certificates))
+		for _, certificate := range extra.Certificates {
+			certificates = append(certificates, praxis.ListenerCertificate{
+				SecretName:  certificate.Secret.Name,
+				ServerNames: slices.Clone(certificate.ServerNames),
+				Default:     certificate.Default,
+			})
+		}
+		if len(certificates) > 0 {
+			if workload.Certificates == nil {
+				workload.Certificates = map[string][]praxis.ListenerCertificate{}
+			}
+			workload.Certificates[listener.Name] = certificates
+		}
 	}
+}
+
+// certificatesReadAtStartup reports a listener with several certificates,
+// whose files praxis reads only when it starts: a change to one of their
+// Secrets has to roll the pods, and no watch tells of it.
+func certificatesReadAtStartup(workload *praxis.Workload) bool {
+	for _, certificates := range workload.Certificates {
+		if len(certificates) > 1 {
+			return true
+		}
+	}
+	return false
 }

@@ -314,15 +314,21 @@ func (c *structureCheck) reservedKeys(spec *praxisv1alpha1.ProxySpec) {
 }
 
 // asWorkload wraps an output the way a caller publishes it, rolling only for
-// startup settings as a gateway does
+// startup settings as a gateway does, with each certificate's secret copied
+// beside the workload under its own name
 func asWorkload(out *Output) *praxis.Workload {
 	workload := &praxis.Workload{
 		Name: "gateway", Namespace: "gateway-ns", Spec: out.Spec.DeepCopy(),
-		ServicePorts:               map[string]int32{},
+		ServicePorts: map[string]int32{}, Certificates: map[string][]praxis.ListenerCertificate{},
 		RollOnlyForStartupSettings: true,
 	}
 	for name, extras := range out.Listeners {
 		workload.ServicePorts[name] = extras.ServicePort
+		for _, certificate := range extras.Certificates {
+			workload.Certificates[name] = append(workload.Certificates[name], praxis.ListenerCertificate{
+				SecretName: certificate.Secret.Name, ServerNames: certificate.ServerNames, Default: certificate.Default,
+			})
+		}
 	}
 	return workload
 }

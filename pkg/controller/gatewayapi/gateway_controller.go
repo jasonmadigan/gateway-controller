@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -52,7 +55,7 @@ type GatewayReconciler struct {
 	// the manager's cache, which holds the gateway api kinds, raw, and what
 	// the layer published
 	cache client.Reader
-	// reads straight from the apiserver the configmaps the publisher writes
+	// reads straight from the apiserver the secrets the publisher resolves
 	live client.Reader
 }
 
@@ -63,6 +66,7 @@ type GatewayReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	return requeueConflicts(r.reconcile(ctx, req))
@@ -152,7 +156,12 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 
+	// secrets are not watched, so a certificate that does not resolve is
+	// looked for again
 	retry := outcome.retry
+	if certificatePending(attached.Listeners) {
+		retry = sooner(retry, certificatePoll)
+	}
 	return ctrl.Result{RequeueAfter: retry}, nil
 }
 
@@ -195,9 +204,18 @@ func (r *GatewayReconciler) release(ctx context.Context, gateway types.Namespace
 }
 
 // publisher runs the workload publisher on the reconciler's client, with
-// configmaps read straight from the apiserver.
+// secrets read straight from the apiserver.
 func (r *GatewayReconciler) publisher() *praxis.WorkloadPublisher {
 	return &praxis.WorkloadPublisher{Client: r.Client, APIReader: r.live, Scheme: r.Scheme}
+}
+
+// certificatePending reports a listener whose certificate does not resolve.
+func certificatePending(listeners []gatewayv1.ListenerStatus) bool {
+	return slices.ContainsFunc(listeners, func(listener gatewayv1.ListenerStatus) bool {
+		resolved := meta.FindStatusCondition(listener.Conditions, string(gatewayv1.ListenerConditionResolvedRefs))
+		return resolved != nil && resolved.Status == metav1.ConditionFalse &&
+			resolved.Reason == string(gatewayv1.ListenerReasonInvalidCertificateRef)
+	})
 }
 
 func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {

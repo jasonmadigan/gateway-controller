@@ -182,23 +182,33 @@ func readinessPort(spec *praxisv1alpha1.ProxySpec) int32 {
 	return port
 }
 
-// renderListenerTLS returns the native TLS config for a listener's certificate,
+// renderListenerTLS returns the native TLS config for a listener's certificates,
 // mounted by the controller's Deployment under the listener's TLS directory. The
 // pinned Praxis release (config/samples/proxy/proxy.yaml) loads certificates as
 // a list and rejects a flat cert_path/key_path pair on the tls block at startup
 // ("unknown field `cert_path`"), so the mounted pair renders as the single entry
 // of the certificates list. Verified against that release with a live
 // CA-verified TLS request.
-func renderListenerTLS(listener *praxisv1alpha1.Listener) *nativeTLS {
-	if listener.TLS == nil {
+func renderListenerTLS(proxy *Workload, listener *praxisv1alpha1.Listener) *nativeTLS {
+	certificates := proxy.listenerCertificates(listener)
+	if len(certificates) == 0 {
 		return nil
 	}
-	return &nativeTLS{
-		Certificates: []nativeTLSCertificate{{
-			CertPath: fmt.Sprintf("%s/%s/tls.crt", tlsMountPrefix, listener.Name),
-			KeyPath:  fmt.Sprintf("%s/%s/tls.key", tlsMountPrefix, listener.Name),
-		}},
+	tls := &nativeTLS{Certificates: make([]nativeTLSCertificate, 0, len(certificates))}
+	for i, certificate := range certificates {
+		_, dir := certificateMount(listener.Name, i, len(certificates))
+		entry := nativeTLSCertificate{
+			CertPath: dir + "/" + tlsCertificateKey,
+			KeyPath:  dir + "/" + tlsPrivateKeyKey,
+		}
+		// praxis serves a lone certificate for every handshake and never reads its names, so only several
+		// carry names and a default; hot_reload is never rendered, as praxis refuses it true for several
+		if len(certificates) > 1 {
+			entry.ServerNames, entry.Default = certificate.ServerNames, certificate.Default
+		}
+		tls.Certificates = append(tls.Certificates, entry)
 	}
+	return tls
 }
 
 // readinessFilterChain returns the health-only filter chain the readiness
@@ -242,7 +252,7 @@ func renderReadinessListener(proxy *Workload, primary corev1.IPFamily) nativeLis
 	spec := proxy.Spec
 	var listenerTLS *nativeTLS
 	if len(spec.Listeners) > 0 {
-		listenerTLS = renderListenerTLS(&spec.Listeners[0])
+		listenerTLS = renderListenerTLS(proxy, &spec.Listeners[0])
 	}
 	return nativeListener{
 		Name:         listenerPortName(spec, readinessListenerBase),
@@ -364,10 +374,13 @@ type nativeTLS struct {
 
 // nativeTLSCertificate is one entry of a listener's certificates list:
 // the certificate chain and private key the runtime loads, mounted by
-// the controller's Deployment from the referenced Secret.
+// the controller's Deployment from the referenced Secret, and the SNI
+// names it is chosen for.
 type nativeTLSCertificate struct {
-	CertPath string `json:"cert_path"`
-	KeyPath  string `json:"key_path"`
+	CertPath    string   `json:"cert_path"`
+	KeyPath     string   `json:"key_path"`
+	ServerNames []string `json:"server_names,omitempty"`
+	Default     bool     `json:"default,omitempty"`
 }
 
 type nativeChain struct {
@@ -536,7 +549,7 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, proxy *Workloa
 			Name:         listener.Name,
 			Address:      net.JoinHostPort(bindAddr, strconv.FormatInt(int64(listener.Port), 10)),
 			FilterChains: listener.FilterChains,
-			TLS:          renderListenerTLS(&listener),
+			TLS:          renderListenerTLS(proxy, &listener),
 		}
 		cfg.Listeners = append(cfg.Listeners, native)
 	}

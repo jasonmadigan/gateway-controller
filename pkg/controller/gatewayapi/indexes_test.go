@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -135,6 +136,33 @@ func TestRouteIndexes(t *testing.T) {
 		if got := extract(route); len(got) != 0 {
 			t.Errorf("%s of a typed route = %v, want none: the cache holds routes raw", name, got)
 		}
+	}
+}
+
+func TestCertificateSecret(t *testing.T) {
+	t.Parallel()
+
+	gateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "infra"},
+		Spec: gatewayv1.GatewaySpec{Listeners: []gatewayv1.Listener{
+			{Name: "http"},
+			{Name: "https", TLS: &gatewayv1.ListenerTLSConfig{CertificateRefs: []gatewayv1.SecretObjectReference{
+				{Name: "local"},
+				{Name: "shared", Namespace: new(gatewayv1.Namespace("certs"))},
+				{Name: "local", Group: new(gatewayv1.Group("")), Kind: new(gatewayv1.Kind("Secret"))},
+				{Name: "bundle", Kind: new(gatewayv1.Kind("ConfigMap"))},
+				{Name: "issued", Group: new(gatewayv1.Group("example.net")), Kind: new(gatewayv1.Kind("Certificate"))},
+			}}},
+		}},
+	}
+
+	want := []types.NamespacedName{
+		{Namespace: "infra", Name: "local"},
+		{Namespace: "certs", Name: "shared"},
+		{Namespace: "infra", Name: "local"},
+	}
+	if got := gatewaySecrets(gateway); !slices.Equal(got, want) {
+		t.Errorf("secrets = %v, want %v", got, want)
 	}
 }
 

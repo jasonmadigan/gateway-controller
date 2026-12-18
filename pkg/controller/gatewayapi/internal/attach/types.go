@@ -21,10 +21,11 @@ type Input struct {
 	Routes []*gatewayv1.HTTPRoute
 	// Namespaces are the namespaces of the Gateway and of Routes.
 	Namespaces []*corev1.Namespace
-	// Services and EndpointSlices are the referenced objects that
+	// Services, EndpointSlices and Secrets are the referenced objects that
 	// exist. A reference to one that is absent here does not resolve.
 	Services       []*corev1.Service
 	EndpointSlices []*discoveryv1.EndpointSlice
+	Secrets        []*corev1.Secret
 }
 
 // Output is what to serve and what to report.

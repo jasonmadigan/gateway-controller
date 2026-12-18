@@ -30,7 +30,7 @@ func decide(t *testing.T, decisions []decision) {
 
 	for _, current := range decisions {
 		t.Run(current.name, func(t *testing.T) {
-			c := conformanceBase().add(current.objects)
+			c := conformanceBase().add(suiteSecrets(), current.objects)
 			in := c.input(cmp.Or(current.gateway, "same-namespace"))
 			current.check(t, c, in, mustAttach(t, in))
 		})
@@ -373,16 +373,106 @@ func decisionGateway(listeners ...gatewayv1.Listener) *gatewayv1.Gateway {
 	return gateway("decision", listeners...)
 }
 
+func httpsDecision(parts ...any) gatewayv1.Listener {
+	return listener("https", gatewayv1.HTTPSProtocolType, 443,
+		append([]any{certificateRef(infraCertificate, "")}, parts...)...)
+}
+
+// refusedOnly is the status of a Gateway whose one listener is refused.
+func refusedOnly(name string, cluster *cluster, refusal want, resolved want) scenario {
+	return scenario{
+		name:     name,
+		cluster:  cluster,
+		gateway:  "decision",
+		accepted: fails(gatewayv1.GatewayConditionAccepted, gatewayv1.GatewayReasonListenersNotValid),
+		listeners: []listenerWant{{
+			name: "https", kinds: httpRouteKinds, conditions: []want{refusal, resolved, notConflicted},
+		}},
+		served: nothingServed,
+	}
+}
+
 func TestListenerDecisions(t *testing.T) {
+	withOptions := httpsDecision()
+	withOptions.TLS.Options = map[gatewayv1.AnnotationKey]gatewayv1.AnnotationValue{"example.com/min-version": "1.3"}
+	withoutTLS := listener("https", gatewayv1.HTTPSProtocolType, 443)
+	validatingClients := decisionGateway(httpsDecision())
+	validatingClients.Spec.TLS = &gatewayv1.GatewayTLSConfig{Frontend: &gatewayv1.FrontendTLSConfig{
+		Default: gatewayv1.TLSConfig{Validation: &gatewayv1.FrontendTLSValidation{
+			CACertificateRefs: []gatewayv1.ObjectReference{{Kind: "ConfigMap", Name: "ca"}},
+		}},
+	}}
 	withParameters := decisionGateway(listener("http", gatewayv1.HTTPProtocolType, 80))
 	withParameters.Spec.Infrastructure = &gatewayv1.GatewayInfrastructure{
 		ParametersRef: &gatewayv1.LocalParametersReference{Kind: "ConfigMap", Name: "parameters"},
 	}
+	opaque := tlsSecret(infraNS, "opaque")
+	opaque.Type = corev1.SecretTypeOpaque
+	conflicted := []want{
+		refusedListener(gatewayv1.ListenerReasonPortUnavailable), listenerResolved,
+		holds(gatewayv1.ListenerConditionConflicted, gatewayv1.ListenerReasonProtocolConflict),
+	}
 
 	run(t, []scenario{
+		refusedOnly("tls options are refused rather than ignored",
+			conformanceBase().add(suiteSecrets(), decisionGateway(withOptions)),
+			refusedListener(gatewayv1.ListenerReasonUnsupportedValue), listenerResolved),
+		refusedOnly("more than one certificate reference is refused",
+			conformanceBase().add(suiteSecrets(), decisionGateway(httpsDecision(certificateRef(infraCertificate, "")))),
+			refusedListener(gatewayv1.ListenerReasonUnsupportedValue), listenerResolved),
+		refusedOnly("an HTTPS listener without tls is invalid",
+			conformanceBase().add(suiteSecrets(), decisionGateway(withoutTLS)),
+			refusedListener(gatewayv1.ListenerReasonInvalid), listenerResolved),
+		refusedOnly("client certificate validation is refused rather than ignored",
+			conformanceBase().add(suiteSecrets(), validatingClients),
+			refusedListener(gatewayv1.ListenerReasonUnsupportedValue), listenerResolved),
+		{
+			name:     "a Secret that is not of type kubernetes.io/tls",
+			cluster:  conformanceBase().add(suiteSecrets(), opaque, decisionGateway(listener("https", gatewayv1.HTTPSProtocolType, 443, certificateRef("opaque", "")))),
+			gateway:  "decision",
+			accepted: gatewayAcceptedWant,
+			listeners: []listenerWant{{name: "https", kinds: httpRouteKinds, conditions: []want{
+				listenerAccepted, unresolvedListener(gatewayv1.ListenerReasonInvalidCertificateRef), notConflicted,
+			}}},
+			served: nothingServed,
+		},
+		{
+			// permission is asked first, so nothing is learnt about what is
+			// in the other namespace
+			name: "a reference into another namespace, to a kind that cannot be a certificate",
+			cluster: conformanceBase().add(suiteSecrets(), decisionGateway(listener("https", gatewayv1.HTTPSProtocolType, 443,
+				gatewayv1.SecretObjectReference{Kind: new(gatewayv1.Kind("ConfigMap")), Name: "certificate",
+					Namespace: new(gatewayv1.Namespace(webNS))}))),
+			gateway:  "decision",
+			accepted: gatewayAcceptedWant,
+			listeners: []listenerWant{{name: "https", kinds: httpRouteKinds, conditions: []want{
+				listenerAccepted, unresolvedListener(gatewayv1.ListenerReasonRefNotPermitted), notConflicted,
+			}}},
+			served: nothingServed,
+		},
+		{
+			name: "listeners that share a port with another protocol are all refused",
+			cluster: conformanceBase().add(suiteSecrets(), decisionGateway(
+				listener("http-8080", gatewayv1.HTTPProtocolType, 8080),
+				listener("https-8080", gatewayv1.HTTPSProtocolType, 8080, certificateRef(infraCertificate, "")),
+				listener("http", gatewayv1.HTTPProtocolType, 80),
+				listener("tcp-80", gatewayv1.TCPProtocolType, 80))),
+			gateway:  "decision",
+			accepted: holds(gatewayv1.GatewayConditionAccepted, gatewayv1.GatewayReasonListenersNotValid),
+			listeners: []listenerWant{
+				{name: "http-8080", kinds: httpRouteKinds, conditions: conflicted},
+				{name: "https-8080", kinds: httpRouteKinds, conditions: conflicted},
+				healthy("http", 0),
+				withoutRouteKinds("tcp-80",
+					refusedListener(gatewayv1.ListenerReasonUnsupportedProtocol), listenerResolved, notConflicted),
+			},
+			served: func(*cluster) *ir.Gateway {
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
+			},
+		},
 		{
 			name: "a Selector without a selector admits nothing",
-			cluster: conformanceBase().add(decisionGateway(
+			cluster: conformanceBase().add(suiteSecrets(), decisionGateway(
 				listener("http", gatewayv1.HTTPProtocolType, 80, gatewayv1.NamespacesFromSelector))),
 			gateway:  "decision",
 			accepted: fails(gatewayv1.GatewayConditionAccepted, gatewayv1.GatewayReasonListenersNotValid),
@@ -394,7 +484,7 @@ func TestListenerDecisions(t *testing.T) {
 		{
 			// attachment does not wait on the Gateway either
 			name: "Gateway parameters are refused rather than ignored",
-			cluster: conformanceBase().add(withParameters,
+			cluster: conformanceBase().add(suiteSecrets(), withParameters,
 				route(infraNS, "decision", parent("decision"), rule(backend("infra-backend-v1", 8080)))),
 			gateway:   "decision",
 			accepted:  fails(gatewayv1.GatewayConditionAccepted, gatewayv1.GatewayReasonInvalidParameters),
@@ -408,7 +498,7 @@ func TestListenerDecisions(t *testing.T) {
 // twoListeners is a Gateway whose two listeners take a route that names
 // neither.
 func twoListeners() *cluster {
-	return conformanceBase().add(
+	return conformanceBase().add(suiteSecrets(),
 		decisionGateway(
 			listener("a", gatewayv1.HTTPProtocolType, 80, gatewayv1.Hostname("a.example.com")),
 			listener("b", gatewayv1.HTTPProtocolType, 80, gatewayv1.Hostname("*.b.example.com"))),
@@ -437,13 +527,35 @@ func TestAttachmentDecisions(t *testing.T) {
 					}
 				}
 				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP,
-					servedListener("a", "a.example.com", rules("a.example.com")...),
-					servedListener("b", "*.b.example.com", rules("*.b.example.com")...))}}
+					servedListener("a", "a.example.com", nil, rules("a.example.com")...),
+					servedListener("b", "*.b.example.com", nil, rules("*.b.example.com")...))}}
+			},
+		},
+		{
+			name: "a parentRef by port takes only the listeners on it",
+			cluster: conformanceBase().add(suiteSecrets(),
+				decisionGateway(listener("http", gatewayv1.HTTPProtocolType, 80),
+					listener("https", gatewayv1.HTTPSProtocolType, 443, certificateRef(infraCertificate, ""))),
+				route(infraNS, "decision", parent("decision", int32(443)), parent("decision", int32(8443)),
+					rule(backend("infra-backend-v1", 8080)))),
+			gateway:   "decision",
+			accepted:  gatewayAcceptedWant,
+			listeners: []listenerWant{healthy("http", 0), healthy("https", 1)},
+			routes: []routeWant{{namespace: infraNS, name: "decision", parents: [][]want{
+				{routeAccepted, routeResolved},
+				{rejectedRoute(gatewayv1.RouteReasonNoMatchingParent), routeResolved},
+			}}},
+			served: func(c *cluster) *ir.Gateway {
+				return &ir.Gateway{Ports: []ir.Port{
+					port(80, ir.ProtocolHTTP, servedListener("http", "", nil)),
+					port(443, ir.ProtocolHTTPS, servedListener("https", "", infraCertificateRef, servedRule(
+						c.source(infraNS, "decision", 0), anyHost, everything, forwardTo(group(1, infraV1...))))),
+				}}
 			},
 		},
 		{
 			name: "a listener that takes no HTTPRoute does not take the route",
-			cluster: conformanceBase().add(
+			cluster: conformanceBase().add(suiteSecrets(),
 				decisionGateway(listener("http", gatewayv1.HTTPProtocolType, 80, routeKind("GRPCRoute"))),
 				route(infraNS, "decision", parent("decision"), rule(backend("infra-backend-v1", 8080)))),
 			gateway:  "decision",
@@ -454,7 +566,7 @@ func TestAttachmentDecisions(t *testing.T) {
 				rejectedRoute(gatewayv1.RouteReasonNotAllowedByListeners), routeResolved,
 			}}}},
 			served: func(*cluster) *ir.Gateway {
-				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", ""))}}
+				return &ir.Gateway{Ports: []ir.Port{port(80, ir.ProtocolHTTP, servedListener("http", "", nil))}}
 			},
 		},
 	})

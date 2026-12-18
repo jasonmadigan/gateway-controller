@@ -19,8 +19,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/yaml"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
 )
@@ -253,7 +255,7 @@ func TestWorkload_ValidateWithoutSpec(t *testing.T) {
 
 	for _, workload := range []*Workload{
 		{},
-		{ServicePorts: map[string]int32{"http": 80}},
+		{ServicePorts: map[string]int32{"http": 80}, Certificates: map[string][]ListenerCertificate{"http": {{SecretName: "a"}}}},
 	} {
 		if got, want := workload.Validate(), []string{"spec: required"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("Validate() = %q, want %q", got, want)
@@ -401,6 +403,50 @@ func TestWorkload_ExtraLabelFindings(t *testing.T) {
 	}
 }
 
+// tlsSecret returns a kubernetes.io/tls Secret whose certificate and key are told apart by content.
+func tlsSecret(name, content string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			tlsCertificateKey: []byte(content + " certificate"),
+			tlsPrivateKeyKey:  []byte(content + " key"),
+		},
+	}
+}
+
+// severalCertificatesWorkload returns a workload whose https listener serves three certificates and whose lone listener one, and
+// which rolls only for startup settings, as several certificates need.
+func severalCertificatesWorkload() (*Workload, []*corev1.Secret) {
+	workload, _ := nonProxyWorkload()
+	workload.RollOnlyForStartupSettings = true
+	workload.Spec.Listeners = []praxisv1alpha1.Listener{
+		{Name: "https", Port: 8443, FilterChains: []string{"main"}},
+		{Name: "lone", Port: 9443, FilterChains: []string{"main"}},
+	}
+	workload.Certificates = map[string][]ListenerCertificate{
+		"https": {
+			{SecretName: "app-tls", ServerNames: []string{"app.example.com"}},
+			{SecretName: "wild-tls", ServerNames: []string{"*.example.org", "api.example.net"}},
+			{SecretName: "fallback-tls", Default: true},
+		},
+		"lone": {{SecretName: "lone-tls", ServerNames: []string{"lone.example.com"}}},
+	}
+	return workload, []*corev1.Secret{
+		tlsSecret("app-tls", "app"), tlsSecret("wild-tls", "wild"), tlsSecret("fallback-tls", "fallback"), tlsSecret("lone-tls", "lone"),
+	}
+}
+
+// withSecrets returns a client builder holding the owner and the secrets.
+func withSecrets(scheme *runtime.Scheme, owner client.Object, secrets []*corev1.Secret) *fake.ClientBuilder {
+	objects := make([]client.Object, 0, 1+len(secrets))
+	objects = append(objects, owner)
+	for _, secret := range secrets {
+		objects = append(objects, secret)
+	}
+	return proxyTestClientBuilder(scheme).WithObjects(objects...)
+}
+
 // TestWorkload_CertificateSecretRollsThroughItsVolume moves a listener's certificate to another Secret on a workload that rolls
 // only for startup settings: the startup revision stays, as the rendered certificate paths do, and the pod template's Secret
 // volume names the new Secret, which rolls the pods.
@@ -417,7 +463,7 @@ func TestWorkload_CertificateSecretRollsThroughItsVolume(t *testing.T) {
 		if err != nil {
 			t.Fatalf("render: %v", err)
 		}
-		revision, err := (&WorkloadPublisher{}).startupRevision(workload, &RenderedWorkload{config: rendered, primary: corev1.IPv4Protocol})
+		revision, err := (&WorkloadPublisher{}).startupRevision(ctx, workload, &RenderedWorkload{config: rendered, primary: corev1.IPv4Protocol})
 		if err != nil {
 			t.Fatalf("startup revision: %v", err)
 		}
@@ -430,6 +476,350 @@ func TestWorkload_CertificateSecretRollsThroughItsVolume(t *testing.T) {
 	}
 	if reflect.DeepEqual(moved, template) {
 		t.Error("pod template unchanged, want its Secret volume to name the new Secret")
+	}
+}
+
+// TestWorkload_LoneCertificateIsTheSpecTLSForm renders and mounts one certificate exactly as the spec TLS, whatever names it has.
+func TestWorkload_LoneCertificateIsTheSpecTLSForm(t *testing.T) {
+	t.Parallel()
+
+	fromSpec, _ := nonProxyWorkload()
+	fromSpec.RollOnlyForStartupSettings = true
+	fromSpec.Spec.Listeners[0].TLS = &praxisv1alpha1.ListenerTLS{CertificateRef: praxisv1alpha1.LocalReference{Name: "edge-tls"}}
+	fromWorkload, _ := nonProxyWorkload()
+	fromWorkload.RollOnlyForStartupSettings = true
+	// praxis serves a lone certificate for every handshake, so its names and default are not rendered, nor checked
+	fromWorkload.Certificates = map[string][]ListenerCertificate{"http": {{SecretName: "edge-tls", ServerNames: []string{"*.com"}, Default: true}}}
+	if problems := fromWorkload.Validate(); len(problems) > 0 {
+		t.Errorf("Validate() = %q, want nothing for names that are not rendered", problems)
+	}
+
+	// with the family unknown the readiness listener is rendered too, mirroring the listener's TLS
+	for _, primary := range []corev1.IPFamily{"", corev1.IPv4Protocol} {
+		want, err := renderProxyConfig(t.Context(), newRenderReader(t), fromSpec, primary)
+		if err != nil {
+			t.Fatalf("render the spec TLS: %v", err)
+		}
+		got, err := renderProxyConfig(t.Context(), newRenderReader(t), fromWorkload, primary)
+		if err != nil {
+			t.Fatalf("render the certificate: %v", err)
+		}
+		if got.Config != want.Config {
+			t.Errorf("primary %q: rendered\n%s\nwant the spec TLS rendering\n%s", primary, got.Config, want.Config)
+		}
+		if got, want := buildPodTemplate(fromWorkload, "revision", "edge-config", nil, "", primary, nil),
+			buildPodTemplate(fromSpec, "revision", "edge-config", nil, "", primary, nil); !reflect.DeepEqual(got, want) {
+			t.Errorf("primary %q: pod template = %+v, want the spec TLS one %+v", primary, got, want)
+		}
+	}
+
+	// the startup revision is the spec TLS one, read without a client
+	revision := func(workload *Workload) string {
+		t.Helper()
+		rendered, err := renderProxyConfig(t.Context(), newRenderReader(t), workload, "")
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		got, err := (&WorkloadPublisher{}).startupRevision(t.Context(), workload, &RenderedWorkload{config: rendered})
+		if err != nil {
+			t.Fatalf("startup revision: %v", err)
+		}
+		return got
+	}
+	if got, want := revision(fromWorkload), revision(fromSpec); got != want {
+		t.Errorf("startup revision = %s, want the spec TLS one %s", got, want)
+	}
+}
+
+// TestWorkload_SeveralCertificates renders, mounts and resolves several certificates on one listener, in place of its spec TLS.
+func TestWorkload_SeveralCertificates(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, secrets := severalCertificatesWorkload()
+	// replaced by the certificates, so neither resolved nor mounted, and absent from the cluster
+	workload.Spec.Listeners[0].TLS = &praxisv1alpha1.ListenerTLS{CertificateRef: praxisv1alpha1.LocalReference{Name: "replaced-tls"}}
+	cl := withSecrets(scheme, workload.Owner, secrets).Build()
+	rendered := publishWorkload(t, &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}, workload)
+
+	var config struct {
+		Listeners []struct {
+			Name string         `json:"name"`
+			TLS  map[string]any `json:"tls"`
+		} `json:"listeners"`
+	}
+	if err := yaml.Unmarshal([]byte(rendered.config.Config), &config); err != nil {
+		t.Fatalf("invalid YAML: %v", err)
+	}
+	got := map[string]map[string]any{}
+	for _, listener := range config.Listeners {
+		got[listener.Name] = listener.TLS
+	}
+	several := map[string]any{"certificates": []any{
+		map[string]any{"cert_path": "/etc/praxis/tls/https/0/tls.crt", "key_path": "/etc/praxis/tls/https/0/tls.key", "server_names": []any{"app.example.com"}},
+		map[string]any{"cert_path": "/etc/praxis/tls/https/1/tls.crt", "key_path": "/etc/praxis/tls/https/1/tls.key", "server_names": []any{"*.example.org", "api.example.net"}},
+		map[string]any{"cert_path": "/etc/praxis/tls/https/2/tls.crt", "key_path": "/etc/praxis/tls/https/2/tls.key", "default": true},
+	}}
+	want := map[string]map[string]any{
+		"https": several,
+		// a lone certificate keeps the spec TLS form, without the name it was given
+		"lone": {"certificates": []any{
+			map[string]any{"cert_path": "/etc/praxis/tls/lone/tls.crt", "key_path": "/etc/praxis/tls/lone/tls.key"},
+		}},
+		// the readiness listener mirrors the first listener's TLS, whose files are already mounted
+		"readiness": several,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("listener TLS = %v, want %v", got, want)
+	}
+
+	deploy := &appsv1.Deployment{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: workload.Namespace, Name: workload.Name}, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	volumes := map[string]string{}
+	for _, volume := range deploy.Spec.Template.Spec.Volumes {
+		if volume.Secret != nil {
+			volumes[volume.Name] = volume.Secret.SecretName
+		}
+	}
+	if want := map[string]string{"cert-https-0": "app-tls", "cert-https-1": "wild-tls", "cert-https-2": "fallback-tls", "tls-lone": "lone-tls"}; !reflect.DeepEqual(volumes, want) {
+		t.Errorf("secret volumes = %v, want %v", volumes, want)
+	}
+	mounts := map[string]string{}
+	for _, mount := range deploy.Spec.Template.Spec.Containers[0].VolumeMounts {
+		mounts[mount.MountPath] = mount.Name
+	}
+	wantMounts := map[string]string{
+		configMountPath:           configVolumeName,
+		"/etc/praxis/tls/https/0": "cert-https-0",
+		"/etc/praxis/tls/https/1": "cert-https-1",
+		"/etc/praxis/tls/https/2": "cert-https-2",
+		"/etc/praxis/tls/lone":    "tls-lone",
+	}
+	if !reflect.DeepEqual(mounts, wantMounts) {
+		t.Errorf("mounts = %v, want %v", mounts, wantMounts)
+	}
+}
+
+// TestWorkload_CertificateReferences reports each Secret a listener's certificates name that does not resolve, once per listener.
+func TestWorkload_CertificateReferences(t *testing.T) {
+	t.Parallel()
+
+	scheme := proxyTestScheme(t)
+	workload, _ := nonProxyWorkload()
+	workload.Spec.Listeners = []praxisv1alpha1.Listener{
+		{Name: "https", Port: 8443, FilterChains: []string{"main"}},
+		{Name: "other", Port: 9443, FilterChains: []string{"main"}},
+	}
+	workload.Certificates = map[string][]ListenerCertificate{
+		"https": {
+			{SecretName: "missing-tls", ServerNames: []string{"a.example.com"}},
+			{SecretName: "missing-tls", ServerNames: []string{"b.example.com"}},
+			{SecretName: "nokey-tls", Default: true},
+			{SecretName: "good-tls", ServerNames: []string{"c.example.com"}},
+		},
+		"other": {{SecretName: "missing-tls"}},
+	}
+	noKey := tlsSecret("nokey-tls", "nokey")
+	delete(noKey.Data, tlsPrivateKeyKey)
+	cl := proxyTestClientBuilder(scheme).WithObjects(noKey, tlsSecret("good-tls", "good")).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered, renderErr, err := publisher.Render(context.Background(), workload)
+	if renderErr != nil || err != nil {
+		t.Fatalf("render: %v, %v", renderErr, err)
+	}
+
+	want := []string{
+		`listener "https": TLS certificate secret "missing-tls" not found`,
+		`listener "https": TLS certificate secret "nokey-tls" lacks key "tls.key"`,
+		`listener "other": TLS certificate secret "missing-tls" not found`,
+	}
+	if got := publisher.ResolveReferences(context.Background(), workload, rendered); !reflect.DeepEqual(got, want) {
+		t.Errorf("ResolveReferences() = %q, want %q", got, want)
+	}
+}
+
+// TestWorkload_CertificateFindings pins what Validate reports for certificates, and that it reports nothing new without any.
+func TestWorkload_CertificateFindings(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		certificates map[string][]ListenerCertificate
+		want         []string
+	}{
+		{name: "none set"},
+		{name: "a lone certificate needs neither server names nor a default", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a"}},
+		}},
+		{name: "several, each told apart", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"a.example.com"}}, {SecretName: "b", ServerNames: []string{"*.example.org"}}, {SecretName: "c", Default: true}},
+		}},
+		{name: "no such listener", certificates: map[string][]ListenerCertificate{"nope": {{SecretName: "a"}}}, want: []string{
+			`certificates for "nope": no such listener`,
+		}},
+		{name: "no secret", certificates: map[string][]ListenerCertificate{"http": {{ServerNames: []string{"a.example.com"}}}}, want: []string{
+			`listener "http": certificate 0 names no secret`,
+		}},
+		{name: "several without server names", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a"}, {SecretName: "b", Default: true}, {SecretName: "c"}},
+		}, want: []string{
+			`listener "http": the certificate from secret "a" needs server names, as it is not the default`,
+			`listener "http": the certificate from secret "c" needs server names, as it is not the default`,
+		}},
+		{name: "two defaults", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", Default: true}, {SecretName: "b", Default: true, ServerNames: []string{"b.example.com"}}},
+		}, want: []string{
+			`listener "http": 2 certificates are the default, and at most one may be`,
+		}},
+		{name: "a server name twice, in any case", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"a.example.com", "x.example.com"}}, {SecretName: "b", ServerNames: []string{"A.Example.com", "a.example.com"}}},
+		}, want: []string{
+			`listener "http": server name "A.Example.com" is listed more than once`,
+		}},
+		// the cases crates/tls/src/config/listener.rs, sni_match.rs and setup/sni.rs test several certificates with
+		{name: "all named, none the default", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"a.example.com"}}, {SecretName: "b", ServerNames: []string{"b.example.com"}}},
+		}},
+		{name: "the default named too", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"a.example.com"}, Default: true}, {SecretName: "b", ServerNames: []string{"b.example.com"}}},
+		}},
+		{name: "one certificate for two names", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"api.example.com", "web.example.com"}}, {SecretName: "b", Default: true}},
+		}},
+		{name: "a wildcard twice", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"*.example.com"}}, {SecretName: "b", ServerNames: []string{"*.example.com"}}},
+		}, want: []string{
+			`listener "http": server name "*.example.com" is listed more than once`,
+		}},
+		{name: "a name and the wildcard over it", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"api.example.com"}}, {SecretName: "b", ServerNames: []string{"*.example.com"}}},
+		}},
+		{name: "names Praxis refuses, each once", certificates: map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"*.com", "192.168.1.1"}}, {SecretName: "b", ServerNames: []string{"*.com", "ok.example.com"}}},
+		}, want: []string{
+			`listener "http": server name "*.com": wildcard requires at least 3 labels (e.g. *.example.com)`,
+			`listener "http": server name "192.168.1.1": must be a hostname, not an IP address`,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			workload, _ := nonProxyWorkload()
+			workload.RollOnlyForStartupSettings = true
+			workload.Certificates = tc.certificates
+			if got := workload.Validate(); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("Validate() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// praxis applies several certificates only when it starts, so the startup revision has to see them
+	t.Run("several on a workload that does not roll only for startup settings", func(t *testing.T) {
+		t.Parallel()
+		workload, _ := nonProxyWorkload()
+		workload.Certificates = map[string][]ListenerCertificate{
+			"http": {{SecretName: "a", ServerNames: []string{"a.example.com"}}, {SecretName: "b", Default: true}},
+		}
+		want := []string{`listener "http": several certificates need RollOnlyForStartupSettings, as Praxis applies them only when it starts`}
+		if got := workload.Validate(); !reflect.DeepEqual(got, want) {
+			t.Errorf("Validate() = %q, want %q", got, want)
+		}
+		workload.Certificates["http"] = workload.Certificates["http"][:1]
+		if got := workload.Validate(); len(got) > 0 {
+			t.Errorf("Validate() = %q, want nothing for a lone certificate, whose volume rolls the pods", got)
+		}
+	})
+}
+
+// TestWorkload_CertificateStartupRevision pins which certificate changes restart Praxis: any to a list of several, and new content in one.
+func TestWorkload_CertificateStartupRevision(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	revision := func(t *testing.T, workload *Workload, secrets []*corev1.Secret) string {
+		t.Helper()
+		cl := withSecrets(scheme, workload.Owner, secrets).Build()
+		publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+		rendered, renderErr, err := publisher.Render(ctx, workload)
+		if renderErr != nil || err != nil {
+			t.Fatalf("render: %v, %v", renderErr, err)
+		}
+		got, err := publisher.startupRevision(ctx, workload, rendered)
+		if err != nil {
+			t.Fatalf("startup revision: %v", err)
+		}
+		return got
+	}
+
+	t.Run("none set reads no secret", func(t *testing.T) {
+		t.Parallel()
+		workload, _ := nonProxyWorkload()
+		workload.RollOnlyForStartupSettings = true
+		rendered, err := renderProxyConfig(ctx, newRenderReader(t), workload, "")
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		if _, err := (&WorkloadPublisher{}).startupRevision(ctx, workload, &RenderedWorkload{config: rendered}); err != nil {
+			t.Errorf("startup revision without a client = %v, want no read", err)
+		}
+	})
+
+	before := func() string {
+		workload, secrets := severalCertificatesWorkload()
+		return revision(t, workload, secrets)
+	}()
+	for _, tc := range []struct {
+		name    string
+		change  func(*Workload, map[string]*corev1.Secret)
+		restart bool
+	}{
+		{name: "nothing", change: func(*Workload, map[string]*corev1.Secret) {}},
+		{name: "a server name", restart: true, change: func(workload *Workload, _ map[string]*corev1.Secret) {
+			workload.Certificates["https"][0].ServerNames = []string{"app2.example.com"}
+		}},
+		{name: "the default", restart: true, change: func(workload *Workload, _ map[string]*corev1.Secret) {
+			workload.Certificates["https"][2].Default = false
+			workload.Certificates["https"][2].ServerNames = []string{"fallback.example.com"}
+			workload.Certificates["https"][0].Default = true
+		}},
+		{name: "the order", restart: true, change: func(workload *Workload, _ map[string]*corev1.Secret) {
+			certificates := workload.Certificates["https"]
+			certificates[0], certificates[1] = certificates[1], certificates[0]
+		}},
+		{name: "a lone certificate's server name, which is not rendered", change: func(workload *Workload, _ map[string]*corev1.Secret) {
+			workload.Certificates["lone"][0].ServerNames = nil
+		}},
+		{name: "a lone certificate's default, which is not rendered", change: func(workload *Workload, _ map[string]*corev1.Secret) {
+			workload.Certificates["lone"][0].Default = true
+		}},
+		{name: "a certificate among several", restart: true, change: func(_ *Workload, secrets map[string]*corev1.Secret) {
+			secrets["wild-tls"].Data[tlsCertificateKey] = []byte("renewed certificate")
+		}},
+		{name: "a key among several", restart: true, change: func(_ *Workload, secrets map[string]*corev1.Secret) {
+			secrets["app-tls"].Data[tlsPrivateKeyKey] = []byte("rotated key")
+		}},
+		{name: "a Secret key Praxis does not read", change: func(_ *Workload, secrets map[string]*corev1.Secret) {
+			secrets["app-tls"].Data["ca.crt"] = []byte("issuer")
+		}},
+		{name: "a lone certificate, which Praxis reloads itself", change: func(_ *Workload, secrets map[string]*corev1.Secret) {
+			secrets["lone-tls"].Data[tlsCertificateKey] = []byte("renewed certificate")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			workload, secrets := severalCertificatesWorkload()
+			byName := map[string]*corev1.Secret{}
+			for _, secret := range secrets {
+				byName[secret.Name] = secret
+			}
+			tc.change(workload, byName)
+			if restarts := revision(t, workload, secrets) != before; restarts != tc.restart {
+				t.Errorf("startup revision changed = %t, want %t", restarts, tc.restart)
+			}
+		})
 	}
 }
 
@@ -459,7 +849,7 @@ func TestWorkload_StartupRevisionBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("render: %v", err)
 		}
-		got, err := (&WorkloadPublisher{}).startupRevision(workload, &RenderedWorkload{config: rendered})
+		got, err := (&WorkloadPublisher{}).startupRevision(t.Context(), workload, &RenderedWorkload{config: rendered})
 		if err != nil {
 			t.Fatalf("startup revision: %v", err)
 		}
@@ -771,6 +1161,78 @@ func TestReconcileProxy_DropsARolloutRestart(t *testing.T) {
 	}
 }
 
+// TestWorkload_RenewedCertificatesRollThePods holds readiness back from pods that hold a renewed certificate's old content, and rolls them.
+func TestWorkload_RenewedCertificatesRollThePods(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, secrets := severalCertificatesWorkload()
+	cl := withSecrets(scheme, workload.Owner, secrets).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered := publishWorkload(t, publisher, workload)
+
+	key := types.NamespacedName{Namespace: workload.Namespace, Name: workload.Name}
+	deploy := &appsv1.Deployment{}
+	if err := cl.Get(ctx, key, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	published := deploy.Spec.Template.Annotations[startupRevisionAnnotation]
+	deploy.Status = appsv1.DeploymentStatus{ObservedGeneration: deploy.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1}
+	if err := cl.Status().Update(ctx, deploy); err != nil {
+		t.Fatalf("roll the deployment out: %v", err)
+	}
+	if readiness, err := publisher.Readiness(ctx, workload, rendered); err != nil || !readiness.Ready {
+		t.Fatalf("readiness after the rollout = %+v, %v, want ready", readiness, err)
+	}
+
+	renewed := secrets[1]
+	renewed.Data[tlsCertificateKey] = []byte("renewed certificate")
+	if err := cl.Update(ctx, renewed); err != nil {
+		t.Fatalf("renew %s: %v", renewed.Name, err)
+	}
+	if readiness, err := publisher.Readiness(ctx, workload, rendered); err != nil || readiness.Ready {
+		t.Errorf("readiness after the renewal = %+v, %v, want not ready while the pods hold the old certificate", readiness, err)
+	}
+	publishWorkload(t, publisher, workload)
+	if err := cl.Get(ctx, key, deploy); err != nil {
+		t.Fatalf("get deployment: %v", err)
+	}
+	if deploy.Spec.Template.Annotations[startupRevisionAnnotation] == published {
+		t.Error("the renewal left the pod template as it was, so the pods keep the old certificate")
+	}
+}
+
+// TestWorkload_UnreadableCertificatePublishesNothing reads the certificates the startup revision covers before anything is written.
+func TestWorkload_UnreadableCertificatePublishesNothing(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	workload, secrets := severalCertificatesWorkload()
+	readFailed := errors.New("read failed")
+	cl := withSecrets(scheme, workload.Owner, secrets).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Secret); ok {
+				return readFailed
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+	rendered, renderErr, err := publisher.Render(ctx, workload)
+	if renderErr != nil || err != nil {
+		t.Fatalf("render: %v, %v", renderErr, err)
+	}
+	if _, err := publisher.Publish(ctx, workload, rendered); !errors.Is(err, readFailed) {
+		t.Fatalf("publish = %v, want the failed read", err)
+	}
+	var configMaps corev1.ConfigMapList
+	if err := cl.List(ctx, &configMaps); err != nil || len(configMaps.Items) > 0 {
+		t.Errorf("config maps after a failed read = %d, %v, want none", len(configMaps.Items), err)
+	}
+}
+
 // TestWorkload_DrainOnStop gives a stopping pod a preStop sleep, and a grace period that keeps Praxis's own after it, only when
 // the workload asks, as no Proxy does.
 func TestWorkload_DrainOnStop(t *testing.T) {
@@ -801,5 +1263,69 @@ func TestWorkload_DrainOnStop(t *testing.T) {
 	// praxis keeps the 30 s it has today after SIGTERM, for its 5 s drain and its runtimes' shutdown
 	if grace := *deploy.Spec.Template.Spec.TerminationGracePeriodSeconds; grace != preStopWaitSeconds+defaultTerminationGracePeriod {
 		t.Errorf("grace period = %d, want the sleep and %d s after it", grace, defaultTerminationGracePeriod)
+	}
+}
+
+// TestServerNameProblem runs the cases the Praxis v0.8.0 source tests its server name rules with, file by file.
+func TestServerNameProblem(t *testing.T) {
+	t.Parallel()
+
+	const (
+		empty, tooLong, ipAddress = "must not be empty", "exceeds 253 characters", "must be a hostname, not an IP address"
+		bare, misplaced, shallow  = "wildcard requires a domain suffix", "wildcard is only permitted as the complete leftmost label", "wildcard requires at least 3 labels (e.g. *.example.com)"
+		emptyLabel, longLabel     = "label is empty", "label exceeds 63 characters"
+		character, hyphen         = "contains invalid characters", "label must not start or end with a hyphen"
+	)
+	for _, tc := range []struct {
+		name string
+		want string // praxis's reason, empty when it accepts the name
+	}{
+		// crates/tls/src/sni_name.rs
+		{name: "example.com"},
+		{name: "*.example.com"},
+		{name: "*.sub.example.com"},
+		{name: "localhost"},
+		{name: "", want: empty},
+		{name: "192.168.1.1", want: ipAddress},
+		{name: "::1", want: ipAddress},
+		{name: "*", want: bare},
+		{name: "a*.example.com", want: misplaced},
+		{name: "foo.*.com", want: misplaced},
+		{name: "*.*.com", want: misplaced},
+		{name: "*.192.168.1.1", want: ipAddress},
+		{name: "-example.com", want: hyphen},
+		{name: "has_underscore.com", want: character},
+		{name: strings.Repeat("a", 64) + ".example.com", want: longLabel},
+		{name: strings.Repeat("a", 250) + ".example.com", want: tooLong},
+		{name: "*." + strings.Repeat("a", 240) + ".example.com", want: tooLong},
+		{name: "head*.tail.example", want: misplaced},
+		{name: "first_second.example.com", want: character},
+		// crates/tls/src/dns.rs, its labels inside names
+		{name: "example.abc123.my-host.a"},
+		{name: "api.us-east.example.com"},
+		{name: strings.Repeat("a", 63) + ".example.com"},
+		{name: strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)},
+		{name: "api..example.com", want: emptyLabel},
+		{name: "example.com.", want: emptyLabel},
+		{name: ".example.com", want: emptyLabel},
+		{name: "-start.example.com", want: hyphen},
+		{name: "example.end-", want: hyphen},
+		{name: "has space.example.com", want: character},
+		// crates/tls/src/config/certs.rs
+		{name: "*.com", want: shallow},
+		{name: "example-.com", want: hyphen},
+		// crates/tls/src/sni_match.rs
+		{name: "API.Example.COM"},
+		// beyond the source's cases, as praxis -t v0.8.0 answers them: what parses as an address, and bytes outside ascii
+		{name: "01.1.1.1"},
+		{name: "256.1.1.1"},
+		{name: "::ffff:1.2.3.4", want: ipAddress},
+		{name: "fe80::1%eth0", want: character},
+		{name: "ex\u00e4mple.com", want: character},
+		{name: "*.a", want: shallow},
+	} {
+		if got := serverNameProblem(tc.name); got != tc.want {
+			t.Errorf("serverNameProblem(%q) = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

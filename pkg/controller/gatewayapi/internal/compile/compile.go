@@ -64,6 +64,7 @@ func compile(gw *ir.Gateway, opts Options, markerLimit int) (*Output, error) {
 			return nil, fmt.Errorf("port %d: %w", port.Number, err)
 		}
 		out.Unserved = append(out.Unserved, compiled.unserved...)
+		out.UnservedListeners = append(out.UnservedListeners, compiled.listeners...)
 		if len(compiled.chains) == 0 {
 			continue
 		}
@@ -75,7 +76,7 @@ func compile(gw *ir.Gateway, opts Options, markerLimit int) (*Output, error) {
 		if out.Listeners == nil {
 			out.Listeners = map[string]ListenerExtras{}
 		}
-		out.Listeners[listener.Name] = ListenerExtras{ServicePort: port.Number}
+		out.Listeners[listener.Name] = ListenerExtras{ServicePort: port.Number, Certificates: compiled.certificates}
 	}
 	if len(spec.Listeners) > 0 {
 		out.Spec = spec
@@ -116,17 +117,23 @@ func mapPorts(ports []ir.Port) (map[int32]int32, error) {
 // compilePort returns no chains for a port it cannot serve
 // compiledPort has no chains when the port cannot be served
 type compiledPort struct {
-	chains   []praxisv1alpha1.ProxyFilterChain
-	unserved []Unserved
+	chains       []praxisv1alpha1.ProxyFilterChain
+	certificates []Certificate
+	unserved     []Unserved
+	// listeners are those left out or narrowed
+	listeners []UnservedListener
 }
 
 func compilePort(port *ir.Port, name string, markerLimit int) (*compiledPort, error) {
-	if port.Protocol != ir.ProtocolHTTP {
+	if port.Protocol != ir.ProtocolHTTP && port.Protocol != ir.ProtocolHTTPS {
 		return nil, fmt.Errorf("unknown protocol %q", port.Protocol)
 	}
 	hostnames := make([]string, 0, len(port.Listeners))
 	for at := range port.Listeners {
 		listener := &port.Listeners[at]
+		if port.Protocol == ir.ProtocolHTTP && listener.Certificate != nil {
+			return nil, fmt.Errorf("http listener %q has a certificate", listener.Name)
+		}
 		hostnames = append(hostnames, strings.ToLower(listener.Hostname))
 	}
 	return compileListeners(port, name, listenerRanks(hostnames), markerLimit)
@@ -135,12 +142,30 @@ func compilePort(port *ir.Port, name string, markerLimit int) (*compiledPort, er
 // compileListeners compiles the listeners of a port
 func compileListeners(port *ir.Port, name string, ranks []int, markerLimit int) (*compiledPort, error) {
 	compiled := &compiledPort{}
-	units, err := collectUnits(port)
+	// listeners praxis cannot serve, and those it serves for fewer names, with why
+	var refused, narrowed map[int]string
+	if port.Protocol == ir.ProtocolHTTPS {
+		certificates, tls, err := portCertificates(port)
+		if err != nil {
+			return nil, err
+		}
+		compiled.certificates, refused, narrowed = certificates, tls.refused, tls.narrowed
+	}
+	for at := range port.Listeners {
+		message, found := refused[at]
+		if !found {
+			message, found = narrowed[at]
+		}
+		if found {
+			compiled.listeners = append(compiled.listeners, UnservedListener{Name: port.Listeners[at].Name, Message: message})
+		}
+	}
+	units, err := collectUnits(port, refused)
 	if err != nil {
 		return nil, err
 	}
-	if port.Protocol == ir.ProtocolHTTP {
-		blockers, err := listenerBlockers(port, units, ranks)
+	if port.Protocol == ir.ProtocolHTTP || len(compiled.certificates) > 0 {
+		blockers, err := listenerBlockers(port, units, refused, ranks)
 		if err != nil {
 			return nil, err
 		}
@@ -152,24 +177,25 @@ func compileListeners(port *ir.Port, name string, ranks []int, markerLimit int) 
 			return nil, err
 		}
 	}
-	compiled.unserved = unservedRules(port, units)
+	compiled.unserved = unservedRules(port, units, refused)
 	return compiled, nil
 }
 
 // listenerBlockers are the catch-alls of the listeners that a less specific
 // listener with routes overlaps: each answers 404 to what its listener's own
 // rules do not take, which gateway api never gives a less specific listener
-func listenerBlockers(port *ir.Port, units []*unit, ranks []int) ([]*unit, error) {
+func listenerBlockers(port *ir.Port, units []*unit, refused map[int]string, ranks []int) ([]*unit, error) {
 	var blockers []*unit
 	for at := range port.Listeners {
 		listener := &port.Listeners[at]
 		host := strings.ToLower(listener.Hostname)
-		if host == "" {
+		if _, left := refused[at]; left || host == "" {
 			continue
 		}
 		overlapped := false
 		for other := range port.Listeners {
-			overlapped = overlapped || ranks[other] > ranks[at] &&
+			_, otherLeft := refused[other]
+			overlapped = overlapped || !otherLeft && ranks[other] > ranks[at] &&
 				hostCovers(strings.ToLower(port.Listeners[other].Hostname), host) &&
 				slices.ContainsFunc(units, func(attached *unit) bool { return attached.attachedTo(other) })
 		}
@@ -192,11 +218,23 @@ func listenerBlockers(port *ir.Port, units []*unit, ranks []int) ([]*unit, error
 	return blockers, nil
 }
 
-// unservedRules reports, listener by listener, each refused unit attached to it
-func unservedRules(port *ir.Port, units []*unit) []Unserved {
+// unservedRules reports, listener by listener, the rules of a listener praxis
+// cannot serve and each refused unit attached to it
+func unservedRules(port *ir.Port, units []*unit, refused map[int]string) []Unserved {
 	var unserved []Unserved
 	for at := range port.Listeners {
 		listener := &port.Listeners[at]
+		if message, found := refused[at]; found {
+			sources := make([]ir.RuleSource, 0, len(listener.Rules))
+			for number := range listener.Rules {
+				sources = append(sources, listener.Rules[number].Source)
+			}
+			slices.SortFunc(sources, compareRuleSources)
+			for _, source := range sources {
+				unserved = append(unserved, Unserved{Listener: listener.Name, Source: source, Message: message})
+			}
+			continue
+		}
 		for _, left := range units {
 			if left.refusal != "" && left.attachedTo(at) {
 				unserved = append(unserved, Unserved{Listener: listener.Name, Source: left.source, Message: left.refusal})

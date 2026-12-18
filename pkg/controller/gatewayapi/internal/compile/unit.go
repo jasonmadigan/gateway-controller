@@ -72,7 +72,15 @@ func compareSources(left, right *unit) int {
 	return cmp.Or(cmp.Compare(left.route, right.route), cmp.Compare(left.source.Index, right.source.Index))
 }
 
-func collectUnits(port *ir.Port) ([]*unit, error) {
+func compareRuleSources(left, right ir.RuleSource) int {
+	return cmp.Or(
+		cmp.Compare(left.Namespace+"/"+left.Name, right.Namespace+"/"+right.Name),
+		cmp.Compare(left.Index, right.Index),
+	)
+}
+
+// collectUnits leaves out the rules of the skipped listeners
+func collectUnits(port *ir.Port, skipped map[int]string) ([]*unit, error) {
 	type key struct {
 		namespace, name string
 		index           int
@@ -81,6 +89,9 @@ func collectUnits(port *ir.Port) ([]*unit, error) {
 	bySource := map[key]*unit{}
 	byName := map[string]bool{}
 	for at := range port.Listeners {
+		if _, skip := skipped[at]; skip {
+			continue
+		}
 		for number := range port.Listeners[at].Rules {
 			rule := &port.Listeners[at].Rules[number]
 			source := key{namespace: rule.Source.Namespace, name: rule.Source.Name, index: rule.Source.Index}

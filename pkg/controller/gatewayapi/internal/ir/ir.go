@@ -25,7 +25,8 @@ type Port struct {
 type Protocol string
 
 const (
-	ProtocolHTTP Protocol = "HTTP"
+	ProtocolHTTP  Protocol = "HTTP"
+	ProtocolHTTPS Protocol = "HTTPS"
 )
 
 // Listener is one valid Gateway listener.
@@ -33,8 +34,16 @@ type Listener struct {
 	Name string
 	// Hostname is empty when the listener matches any host.
 	Hostname string
+	// Certificate is set on HTTPS listeners and nowhere else.
+	Certificate *SecretRef
 	// Rules belong to the routes attached to this listener.
 	Rules []Rule
+}
+
+// SecretRef names a kubernetes.io/tls Secret the Gateway may use.
+type SecretRef struct {
+	Namespace string
+	Name      string
 }
 
 // Rule is one HTTPRoute rule as attached to one listener.

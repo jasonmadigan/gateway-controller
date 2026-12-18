@@ -1,7 +1,10 @@
 package attach
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,7 +34,11 @@ type listenerState struct {
 	// conflict is what it shares with another listener and may not.
 	conflict *listenerFinding
 	// unresolved are the references that do not resolve.
-	unresolved []listenerFinding
+	unresolved  []listenerFinding
+	certificate *ir.SecretRef
+	// overlaps names the HTTPS listeners on the port that take some of the
+	// same hosts.
+	overlaps []string
 	// withheld says the Gateway as a whole is not accepted.
 	withheld bool
 }
@@ -56,6 +63,7 @@ func (w *world) listeners(withheld bool) []*listenerState {
 		states = append(states, state)
 	}
 	markConflicts(states)
+	markOverlaps(states)
 	return states
 }
 
@@ -71,7 +79,7 @@ func (w *world) listener(spec *gatewayv1.Listener) *listenerState {
 	if state.protocol == "" {
 		state.defect = &listenerFinding{
 			reason:  gatewayv1.ListenerReasonUnsupportedProtocol,
-			message: fmt.Sprintf("Protocol %s is not supported: only HTTP is", spec.Protocol),
+			message: fmt.Sprintf("Protocol %s is not supported: only HTTP and HTTPS are", spec.Protocol),
 		}
 		state.unresolved = badKinds
 		return state
@@ -79,7 +87,10 @@ func (w *world) listener(spec *gatewayv1.Listener) *listenerState {
 
 	var badPolicy *listenerFinding
 	state.from, state.selector, badPolicy = namespacePolicy(spec.AllowedRoutes)
-	state.defect = badPolicy
+	state.defect = cmp.Or(w.tlsDefect(spec, state.protocol), badPolicy)
+	if state.protocol == ir.ProtocolHTTPS && spec.TLS != nil {
+		state.certificate, state.unresolved = w.certificates(spec.TLS.CertificateRefs)
+	}
 	state.unresolved = append(state.unresolved, badKinds...)
 	return state
 }
@@ -88,7 +99,9 @@ func servedProtocol(protocol gatewayv1.ProtocolType) ir.Protocol {
 	switch protocol {
 	case gatewayv1.HTTPProtocolType:
 		return ir.ProtocolHTTP
-	case gatewayv1.HTTPSProtocolType, gatewayv1.TLSProtocolType, gatewayv1.TCPProtocolType, gatewayv1.UDPProtocolType:
+	case gatewayv1.HTTPSProtocolType:
+		return ir.ProtocolHTTPS
+	case gatewayv1.TLSProtocolType, gatewayv1.TCPProtocolType, gatewayv1.UDPProtocolType:
 		return ""
 	default:
 		return ""
@@ -165,6 +178,49 @@ func namespacePolicy(allowed *gatewayv1.AllowedRoutes) (gatewayv1.FromNamespaces
 	}
 }
 
+// tlsDefect checks what the schema leaves to the implementation in an HTTPS
+// listener's tls block, not what it refers to.
+func (w *world) tlsDefect(spec *gatewayv1.Listener, protocol ir.Protocol) *listenerFinding {
+	if protocol != ir.ProtocolHTTPS {
+		return nil
+	}
+	unsupported := func(message string) *listenerFinding {
+		return &listenerFinding{reason: gatewayv1.ListenerReasonUnsupportedValue, message: message}
+	}
+
+	config := spec.TLS
+	switch {
+	case config == nil:
+		return &listenerFinding{reason: gatewayv1.ListenerReasonInvalid, message: "An HTTPS listener needs tls"}
+	case len(config.Options) > 0:
+		keys := make([]string, 0, len(config.Options))
+		for _, key := range slices.Sorted(maps.Keys(config.Options)) {
+			keys = append(keys, string(key))
+		}
+		return unsupported("tls.options are not supported: " + strings.Join(keys, ", "))
+	case len(config.CertificateRefs) > 1:
+		return unsupported("Only one tls.certificateRefs entry per listener is supported")
+	case w.validatesClients(spec.Port):
+		return unsupported("Client certificate validation (spec.tls.frontend) is not supported")
+	}
+	return nil
+}
+
+// validatesClients reports whether the Gateway asks for client certificates
+// on a port.
+func (w *world) validatesClients(port gatewayv1.PortNumber) bool {
+	config := w.gateway.Spec.TLS
+	if config == nil || config.Frontend == nil {
+		return false
+	}
+	for _, override := range config.Frontend.PerPort {
+		if override.Port == port {
+			return override.TLS.Validation != nil
+		}
+	}
+	return config.Frontend.Default.Validation != nil
+}
+
 // markConflicts refuses the listeners of a port that listeners of more than
 // one protocol share: a port carries one protocol. Listeners whose protocol
 // is not served are refused on their own and take no part.
@@ -191,6 +247,28 @@ func markConflicts(states []*listenerState) {
 	}
 }
 
+// markOverlaps finds the accepted HTTPS listeners of a port whose hostnames
+// take some of the same hosts.
+func markOverlaps(states []*listenerState) {
+	terminating := func(state *listenerState) bool {
+		return state.protocol == ir.ProtocolHTTPS && state.valid()
+	}
+
+	for _, state := range states {
+		if !terminating(state) {
+			continue
+		}
+		for _, other := range states {
+			if other == state || !terminating(other) || other.spec.Port != state.spec.Port {
+				continue
+			}
+			if _, shared := intersect(state.hostname, other.hostname); shared {
+				state.overlaps = append(state.overlaps, string(other.spec.Name))
+			}
+		}
+	}
+}
+
 // valid reports whether the listener is accepted.
 func (s *listenerState) valid() bool {
 	return s.defect == nil && s.conflict == nil
@@ -207,11 +285,18 @@ func (s *listenerState) serving() bool {
 	if s.withheld || !s.valid() {
 		return false
 	}
-	return s.protocol == ir.ProtocolHTTP
+	return s.protocol == ir.ProtocolHTTP || s.certificate != nil
 }
 
 func (s *listenerState) status(generation int64) gatewayv1.ListenerStatus {
 	conditions := []metav1.Condition{s.accepted(generation), s.resolved(generation), s.conflicted(generation)}
+	if len(s.overlaps) > 0 {
+		// the api wants this one left out when it does not hold
+		conditions = append(conditions, newCondition(
+			gatewayv1.ListenerConditionOverlappingTLSConfig, true, gatewayv1.ListenerReasonOverlappingHostnames,
+			generation, "Hostname takes some of the same hosts as "+listed(s.overlaps),
+		))
+	}
 
 	return gatewayv1.ListenerStatus{
 		Name:           s.spec.Name,

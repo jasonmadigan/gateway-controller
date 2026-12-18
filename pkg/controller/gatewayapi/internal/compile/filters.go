@@ -301,6 +301,9 @@ func redirectLocation(rule *ir.Rule, redirect *ir.Redirect, port *ir.Port) (stri
 	scheme := redirect.Scheme
 	if scheme == "" {
 		scheme = schemeHTTP
+		if port.Protocol == ir.ProtocolHTTPS {
+			scheme = schemeHTTPS
+		}
 	}
 	host := redirect.Hostname
 	if host == "" {

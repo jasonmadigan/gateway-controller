@@ -100,8 +100,8 @@ func TestListenerIsolation(t *testing.T) {
 			if got := describeRoutes(pipelineOf(t, out, 80)); !slices.Equal(got, tt.want) {
 				t.Errorf("routes:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(tt.want, "\n"))
 			}
-			if len(out.Unserved) > 0 {
-				t.Errorf("left out %+v", out.Unserved)
+			if len(out.UnservedListeners) > 0 || len(out.Unserved) > 0 {
+				t.Errorf("left out %+v and listeners %+v", out.Unserved, out.UnservedListeners)
 			}
 		})
 	}

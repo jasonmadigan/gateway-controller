@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
 )
 
 // a model of how praxis v0.8.0 (git c3d2ae3) runs the filters this package
@@ -758,4 +759,33 @@ func lowerByte(char byte) byte {
 		return char + 'a' - 'A'
 	}
 	return char
+}
+
+// modelCertificate is the secret praxis presents for an sni, none when the sni
+// is empty: a lone certificate for every handshake, else an exact server
+// name, then a wildcard for the sni's first label alone, then the default
+func modelCertificate(certificates []Certificate, sni string) (ir.SecretRef, bool) {
+	if len(certificates) == 1 {
+		return certificates[0].Secret, true
+	}
+	name := asciiLower(strings.TrimSuffix(sni, "."))
+	label, rest, split := strings.Cut(name, ".")
+	for _, wildcard := range []bool{false, true} {
+		for _, certificate := range certificates {
+			for _, serverName := range certificate.ServerNames {
+				suffix, isWildcard := strings.CutPrefix(asciiLower(serverName), "*.")
+				switch {
+				case name == "" || isWildcard != wildcard:
+				case !wildcard && suffix == name, wildcard && split && label != "" && suffix == rest:
+					return certificate.Secret, true
+				}
+			}
+		}
+	}
+	for _, certificate := range certificates {
+		if certificate.Default {
+			return certificate.Secret, true
+		}
+	}
+	return ir.SecretRef{}, false
 }

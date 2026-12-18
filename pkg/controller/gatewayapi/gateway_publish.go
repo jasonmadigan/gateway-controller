@@ -24,8 +24,14 @@ import (
 
 // how soon to look again at what no watch reports
 const (
+	// a certificate secret that does not resolve, which the conformance suite
+	// creates after the gateway that names it
+	certificatePoll = 5 * time.Second
 	// a name another owner holds, which stays taken until someone acts
 	clashPoll = 30 * time.Second
+	// the content of a listener's several certificates, which only a restart
+	// brings into praxis
+	rotationPoll = time.Minute
 	// a configmap of a superseded mount layout, which goes once the deployment
 	// has rolled out: its status normally brings the next pass, and this backs
 	// that up, as the proxy controller does
@@ -120,6 +126,9 @@ func (r *GatewayReconciler) publishCompiled(ctx context.Context, gateway *gatewa
 
 	workload := gatewayWorkload(gateway, compiled)
 	outcome, err := r.publish(ctx, gateway, workload)
+	if err == nil && certificatesReadAtStartup(workload) {
+		outcome.retry = sooner(outcome.retry, rotationPoll)
+	}
 	return outcome, err
 }
 
@@ -141,8 +150,11 @@ func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gate
 		return invalid(renderErr.Error()), nil
 	}
 
+	// attach resolved the certificates a moment ago, so one missing here went
+	// since, and the next pass reports it on its listener
 	if unresolved := publisher.ResolveReferences(ctx, workload, rendered); len(unresolved) > 0 {
 		outcome := pending(strings.Join(unresolved, "; "))
+		outcome.retry = certificatePoll
 		return outcome, nil
 	}
 

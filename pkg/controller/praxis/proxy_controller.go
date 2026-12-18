@@ -552,7 +552,7 @@ func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, 
 }
 
 // resolveReferences reports the spec references that do not resolve
-// against the cluster: the TLS certificate Secret each listener mounts
+// against the cluster: the TLS certificate Secrets each listener mounts
 // and the Secret keys projected as environment variables. Policy
 // references are resolved while rendering the configuration, because
 // their documents are part of the rendered config. An empty return
@@ -560,12 +560,8 @@ func setProxyReferenceCondition(proxy *praxisv1alpha1.Proxy, blocking []string, 
 // proxies, which reference nothing.
 func (r *WorkloadPublisher) resolveReferences(ctx context.Context, proxy *Workload, projections []sourceProjection) []string {
 	var unresolved []string
-	for i := range proxy.Spec.Listeners {
-		listener := &proxy.Spec.Listeners[i]
-		if listener.TLS == nil {
-			continue
-		}
-		name := listener.TLS.CertificateRef.Name
+	for _, mounted := range proxy.certificateSecrets() {
+		listener, name := mounted.listener, mounted.secret
 		secret := &corev1.Secret{}
 		err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: proxy.Namespace, Name: name}, secret)
 		switch {
@@ -1061,24 +1057,24 @@ func buildVolumes(proxy *Workload, cmName string, projections []sourceProjection
 	}}
 
 	for _, listener := range proxy.Spec.Listeners {
-		if listener.TLS == nil {
-			continue
-		}
-		volName := "tls-" + listener.Name
-		volumes = append(volumes, corev1.Volume{
-			Name: volName,
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName:  listener.TLS.CertificateRef.Name,
-					DefaultMode: defaultMode,
+		certificates := proxy.listenerCertificates(&listener)
+		for i, certificate := range certificates {
+			volName, mountPath := certificateMount(listener.Name, i, len(certificates))
+			volumes = append(volumes, corev1.Volume{
+				Name: volName,
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName:  certificate.SecretName,
+						DefaultMode: defaultMode,
+					},
 				},
-			},
-		})
-		mounts = append(mounts, corev1.VolumeMount{
-			Name:      volName,
-			MountPath: fmt.Sprintf("%s/%s", tlsMountPrefix, listener.Name),
-			ReadOnly:  true,
-		})
+			})
+			mounts = append(mounts, corev1.VolumeMount{
+				Name:      volName,
+				MountPath: mountPath,
+				ReadOnly:  true,
+			})
+		}
 	}
 
 	// One read-only volume per file projection, mounted at the source's

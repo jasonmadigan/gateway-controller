@@ -35,6 +35,7 @@ const (
 	kindGateway   = "Gateway"
 	kindHTTPRoute = "HTTPRoute"
 	kindService   = "Service"
+	kindSecret    = "Secret"
 )
 
 // setupIndexes registers the layer's indexes: on the manager's cache for the
@@ -102,6 +103,18 @@ func backendService(routeNamespace string, ref gatewayv1.BackendObjectReference)
 	return named(routeNamespace, ref.Namespace, ref.Name), true
 }
 
+// certificateSecret returns the secret a certificateRef names. an unset
+// namespace is the gateway's own.
+func certificateSecret(gatewayNamespace string, ref gatewayv1.SecretObjectReference) (types.NamespacedName, bool) {
+	if ref.Group != nil && *ref.Group != corev1.GroupName {
+		return types.NamespacedName{}, false
+	}
+	if ref.Kind != nil && *ref.Kind != kindSecret {
+		return types.NamespacedName{}, false
+	}
+	return named(gatewayNamespace, ref.Namespace, ref.Name), true
+}
+
 func named(local string, namespace *gatewayv1.Namespace, name gatewayv1.ObjectName) types.NamespacedName {
 	if namespace != nil {
 		local = string(*namespace)
@@ -147,6 +160,23 @@ func routeServices(route *gatewayv1.HTTPRoute) []types.NamespacedName {
 		}
 	}
 	return services
+}
+
+// gatewaySecrets returns the secrets the gateway's listeners name as certificates.
+func gatewaySecrets(gateway *gatewayv1.Gateway) []types.NamespacedName {
+	var secrets []types.NamespacedName
+	for i := range gateway.Spec.Listeners {
+		tls := gateway.Spec.Listeners[i].TLS
+		if tls == nil {
+			continue
+		}
+		for _, ref := range tls.CertificateRefs {
+			if secret, ok := certificateSecret(gateway.Namespace, ref); ok {
+				secrets = append(secrets, secret)
+			}
+		}
+	}
+	return secrets
 }
 
 func appendNew[T comparable](values []T, value T) []T {

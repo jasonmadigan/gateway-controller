@@ -34,6 +34,11 @@ environment. Lists, such as `CONFORMANCE_SKIP_TESTS`, are comma-separated.
 by default. The report's version is read from the checkout when the suite
 runs, so deploy and run from the same checkout.
 
+`CONFORMANCE_CRD_CHANNEL=experimental` installs the experimental channel,
+which a listener's request filters need. Gateway API refuses experimental
+CRDs over standard ones, so give that cluster a `CONFORMANCE_CLUSTER_NAME` of
+its own.
+
 ## Another Praxis build
 
 Pass `CONFORMANCE_INSTALL` an overlay of `config/gateway-api` that sets

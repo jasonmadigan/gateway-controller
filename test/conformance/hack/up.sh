@@ -7,7 +7,7 @@ set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-: "${METALLB_VERSION:?}"
+: "${METALLB_VERSION:?}" "${CONFORMANCE_CRD_CHANNEL:?}"
 
 create_cluster() {
     if cluster_exists; then
@@ -31,8 +31,19 @@ install_gateway_api() {
     (cd "${CONFORMANCE_DIR}" && go mod download sigs.k8s.io/gateway-api)
     dir="$(cd "${CONFORMANCE_DIR}" && go list -m -f '{{.Dir}}' sigs.k8s.io/gateway-api)"
 
-    echo "==> Installing Gateway API ${GATEWAY_API_VERSION} standard-channel CRDs..."
-    kube apply --server-side -k "${dir}/config/crd"
+    # gateway api refuses experimental crds over standard ones, so a cluster
+    # keeps the channel it was created with
+    case "${CONFORMANCE_CRD_CHANNEL}" in
+        standard) dir="${dir}/config/crd" ;;
+        experimental) dir="${dir}/config/crd/experimental" ;;
+        *)
+            echo "ERROR: CONFORMANCE_CRD_CHANNEL is '${CONFORMANCE_CRD_CHANNEL}', want standard or experimental" >&2
+            exit 1
+            ;;
+    esac
+
+    echo "==> Installing Gateway API ${GATEWAY_API_VERSION} ${CONFORMANCE_CRD_CHANNEL}-channel CRDs..."
+    kube apply --server-side -k "${dir}"
     kube wait --for=condition=Established crd --all --timeout=60s
 }
 
@@ -342,5 +353,5 @@ echo "==> Conformance cluster ready."
 echo ""
 echo "    Cluster:      ${CONFORMANCE_CLUSTER_NAME}"
 echo "    Kubeconfig:   ${CONFORMANCE_KUBECONFIG}"
-echo "    Gateway API:  ${GATEWAY_API_VERSION} (standard channel)"
+echo "    Gateway API:  ${GATEWAY_API_VERSION} (${CONFORMANCE_CRD_CHANNEL} channel)"
 echo "    LB pool:      ${CONFORMANCE_LB_POOL}"

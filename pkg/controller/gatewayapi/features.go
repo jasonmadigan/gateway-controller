@@ -11,7 +11,10 @@ import (
 // conformance suite takes it as --supported-features.
 //
 // an extended feature is listed only once the v1.7.0 suite passes its tests.
-var supportedFeatures = []features.FeatureName{}
+var supportedFeatures = []features.FeatureName{
+	features.SupportGateway,
+	features.SupportGatewayPort8080,
+}
 
 func SupportedFeatures() []features.FeatureName {
 	return slices.Clone(supportedFeatures)

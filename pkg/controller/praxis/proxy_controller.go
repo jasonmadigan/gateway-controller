@@ -289,7 +289,7 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 			Type:               praxisv1alpha1.ConditionTypeProgrammed,
 			Status:             metav1.ConditionFalse,
 			Reason:             publicationFailureReasons[failed.stage],
-			Message:            fmt.Sprintf("Publication failed at stage %s. The controller will retry.", failed.stage),
+			Message:            publicationFailureMessage(failed.stage),
 			ObservedGeneration: proxy.Generation,
 		})
 		if patchErr := r.Status().Patch(ctx, &proxy, patch); patchErr != nil {
@@ -315,6 +315,12 @@ func (r *ProxyReconciler) reconcile(ctx context.Context, req ctrl.Request) (_ ct
 
 	result, outcome := publicationResult(rendered.config.MissingTokenProjections.Total > 0, published.PrunePending)
 	return result, outcome, nil
+}
+
+// publicationFailureMessage names the stage a child write failed at and leaves
+// out what the API server said of it.
+func publicationFailureMessage(stage publicationStage) string {
+	return fmt.Sprintf("Publication failed at stage %s. The controller will retry.", stage)
 }
 
 // publicationFailureReasons maps the stage a child write failed at to the
@@ -728,6 +734,7 @@ func (r *WorkloadPublisher) reconcileConfigMap(ctx context.Context, proxy *Workl
 		if err := controllerutil.SetControllerReference(proxy.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
+		proxy.addExtraLabels(desired)
 		setManagedByLabel(desired)
 		desired.Data = map[string]string{configFileName: configData}
 		return nil
@@ -783,6 +790,7 @@ func (r *WorkloadPublisher) reconcilePolicyDocuments(ctx context.Context, proxy 
 		if err := controllerutil.SetControllerReference(proxy.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
+		proxy.addExtraLabels(desired)
 		setManagedByLabel(desired)
 		desired.Data = data
 		return nil
@@ -792,6 +800,10 @@ func (r *WorkloadPublisher) reconcilePolicyDocuments(ctx context.Context, proxy 
 
 // startupRevisionAnnotation changes only for settings that Praxis cannot reload.
 const startupRevisionAnnotation = "praxis.io/startup-revision"
+
+// restartedAtAnnotation is what kubectl rollout restart stamps on a pod
+// template to roll its pods.
+const restartedAtAnnotation = "kubectl.kubernetes.io/restartedAt"
 
 func (r *WorkloadPublisher) reconcileDeployment(ctx context.Context, proxy *Workload, revision, cmName string, projections []sourceProjection, policyDocsCMName string, primary corev1.IPFamily, tokens []serviceAccountTokenPlan) error {
 	desired := &appsv1.Deployment{
@@ -807,6 +819,7 @@ func (r *WorkloadPublisher) reconcileDeployment(ctx context.Context, proxy *Work
 		if err := controllerutil.SetControllerReference(proxy.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
+		proxy.addExtraLabels(desired)
 		setManagedByLabel(desired)
 		replicas := int32(1)
 		if proxy.Spec.Replicas != nil {
@@ -816,7 +829,14 @@ func (r *WorkloadPublisher) reconcileDeployment(ctx context.Context, proxy *Work
 		desired.Spec.Selector = &metav1.LabelSelector{
 			MatchLabels: proxy.podLabels(),
 		}
+		// a rollout restart's stamp survives the rewrite only where the
+		// workload keeps it; dropped, the rewrite undoes the restart, which
+		// can leave the original pods running
+		restartedAt, restarted := desired.Spec.Template.Annotations[restartedAtAnnotation]
 		desired.Spec.Template = buildPodTemplate(proxy, revision, cmName, projections, policyDocsCMName, primary, tokens)
+		if restarted && proxy.KeepRolloutRestart {
+			desired.Spec.Template.Annotations[restartedAtAnnotation] = restartedAt
+		}
 		return nil
 	})
 	return err
@@ -978,7 +998,7 @@ func setManagedByLabel(obj metav1.Object) {
 // the server's defaulting and fails if an unchanged reconcile writes.
 func buildPodTemplate(proxy *Workload, revision, cmName string, projections []sourceProjection, policyDocsCMName string, primary corev1.IPFamily, tokens []serviceAccountTokenPlan) corev1.PodTemplateSpec {
 	volumes, mounts := buildVolumes(proxy, cmName, projections, policyDocsCMName, tokens)
-	gracePeriod := defaultTerminationGracePeriod
+	lifecycle, gracePeriod := proxy.stopping()
 	container := corev1.Container{
 		Name:                     containerName,
 		Image:                    proxy.Spec.Image,
@@ -988,6 +1008,7 @@ func buildPodTemplate(proxy *Workload, revision, cmName string, projections []so
 		VolumeMounts:             mounts,
 		Env:                      buildEnvVars(proxy),
 		ReadinessProbe:           buildReadinessProbe(proxy, primary),
+		Lifecycle:                lifecycle,
 		ImagePullPolicy:          corev1.PullIfNotPresent,
 		TerminationMessagePath:   corev1.TerminationMessagePathDefault,
 		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
@@ -1250,6 +1271,7 @@ func (r *WorkloadPublisher) reconcileService(ctx context.Context, proxy *Workloa
 		if err := controllerutil.SetControllerReference(proxy.Owner, desired, r.Scheme); err != nil {
 			return err
 		}
+		proxy.addExtraLabels(desired)
 		setManagedByLabel(desired)
 		desired.Spec.Selector = proxy.podLabels()
 		desired.Spec.Type = serviceType(proxy)
@@ -1437,7 +1459,7 @@ func buildServicePorts(proxy *Workload) []corev1.ServicePort {
 	for _, listener := range proxy.Spec.Listeners {
 		ports = append(ports, corev1.ServicePort{
 			Name:       listener.Name,
-			Port:       listener.Port,
+			Port:       proxy.servicePort(&listener),
 			TargetPort: intstr.FromString(listener.Name),
 			Protocol:   corev1.ProtocolTCP,
 		})
@@ -1599,10 +1621,8 @@ func setDeploymentReadyStatus(proxy *praxisv1alpha1.Proxy, deploy *appsv1.Deploy
 		deploy.Status.UnavailableReplicas == 0 &&
 		hasDesiredTokenProjections(deploy, &proxy.Spec)
 	rolloutFailure := ""
-	if deploy.Status.ObservedGeneration >= deploy.Generation && slices.ContainsFunc(deploy.Status.Conditions, func(condition appsv1.DeploymentCondition) bool {
-		return condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse && condition.Reason == "ProgressDeadlineExceeded"
-	}) {
-		rolloutFailure = ". Deployment progress deadline exceeded"
+	if rolloutStalled(deploy) {
+		rolloutFailure = ". " + progressDeadlineExceeded
 	}
 
 	switch {

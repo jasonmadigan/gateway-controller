@@ -89,7 +89,7 @@ func setStatus(class *gatewayv1.GatewayClass) {
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: class.Generation,
 			Reason:             string(reason),
-			Message:            refusal,
+			Message:            truncate(refusal),
 		})
 		return
 	}

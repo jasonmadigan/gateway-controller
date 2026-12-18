@@ -1,0 +1,118 @@
+package gatewayapi
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/praxis"
+)
+
+const (
+	appNameLabel     = "app.kubernetes.io/name"
+	appInstanceLabel = "app.kubernetes.io/instance"
+	// the label the manager's child caches select on, which the publisher
+	// also puts on everything it writes
+	managedByLabel = "app.kubernetes.io/managed-by"
+	managedByValue = "gateway-controller"
+	// every proxy workload selects on the name "praxis", so a gateway's
+	// selector and a proxy's can never match the same pods
+	gatewayAppName = "praxis-gateway"
+
+	// hex digits of the hash that ends a shortened name
+	nameHashLength = 10
+	// starts a shortened name whose own start is not a letter
+	namePrefix = "gw-"
+)
+
+// workloadName names what a gateway publishes: <gateway>-<class> when that
+// is a dns-1035 label, as a service name has to be, and otherwise as much of
+// it as fits, sanitised, with a hash of both names so that it stays unique.
+func workloadName(gateway, class string) string {
+	plain := gateway + "-" + class
+	if len(validation.IsDNS1035Label(plain)) == 0 {
+		return plain
+	}
+
+	// neither name can hold a slash, so no two pairs hash the same input
+	sum := sha256.Sum256([]byte(gateway + "/" + class))
+	suffix := "-" + hex.EncodeToString(sum[:])[:nameHashLength]
+
+	prefix := strings.Map(func(char rune) rune {
+		if (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') {
+			return char
+		}
+		return '-'
+	}, plain)
+	if prefix[0] < 'a' || prefix[0] > 'z' {
+		prefix = namePrefix + prefix
+	}
+	prefix = prefix[:min(len(prefix), validation.DNS1035LabelMaxLength-len(suffix))]
+	return strings.TrimRight(prefix, "-") + suffix
+}
+
+// gatewayWorkloadName names what the gateway publishes under its current class.
+func gatewayWorkloadName(gateway *gatewayv1.Gateway) string {
+	return workloadName(gateway.Name, string(gateway.Spec.GatewayClassName))
+}
+
+// workloadLabels are the pod labels the deployment and the service select
+// on. a selector cannot change once published, so neither can these.
+func workloadLabels(name string) map[string]string {
+	return map[string]string{
+		appNameLabel:     gatewayAppName,
+		appInstanceLabel: name,
+		managedByLabel:   managedByValue,
+	}
+}
+
+// gatewayWorkload describes what the publisher writes for a gateway.
+func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) *praxis.Workload {
+	name := gatewayWorkloadName(gateway)
+	spec := compiled.Spec.DeepCopy()
+	spec.Service = &praxisv1alpha1.ProxyService{Type: new(praxisv1alpha1.ServiceTypeLoadBalancer)}
+
+	workload := &praxis.Workload{
+		Owner:     gateway,
+		Name:      name,
+		Namespace: gateway.Namespace,
+		Labels:    workloadLabels(name),
+		Spec:      spec,
+	}
+	setExtras(workload, gateway, compiled.Listeners)
+	return workload
+}
+
+// setExtras puts on the workload what a gateway's has beyond a proxy's: per
+// listener the Service port compile chose, the
+// gateway-name label when the name fits a label value, pods that go on
+// accepting while they stop, so a rollout refuses no connection, pods that
+// roll only for what praxis cannot reload, and a kubectl rollout restart kept.
+func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map[string]compile.ListenerExtras) {
+	workload.DrainOnStop = true
+	workload.RollOnlyForStartupSettings = true
+	workload.KeepRolloutRestart = true
+	if len(validation.IsValidLabelValue(gateway.Name)) == 0 {
+		workload.ExtraLabels = map[string]string{gatewayv1.GatewayNameLabelKey: gateway.Name}
+	}
+
+	for i := range workload.Spec.Listeners {
+		listener := &workload.Spec.Listeners[i]
+		extra, ok := extras[listener.Name]
+		if !ok {
+			continue
+		}
+
+		if extra.ServicePort != 0 && extra.ServicePort != listener.Port {
+			if workload.ServicePorts == nil {
+				workload.ServicePorts = map[string]int32{}
+			}
+			workload.ServicePorts[listener.Name] = extra.ServicePort
+		}
+	}
+}

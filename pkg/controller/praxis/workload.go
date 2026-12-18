@@ -2,12 +2,18 @@ package praxis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
+	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
@@ -20,6 +26,21 @@ type Workload struct {
 	Namespace string            // holds the published objects and resolves the spec's local references
 	Labels    map[string]string // pod labels, which the Deployment and Service select on
 	Spec      *praxisv1alpha1.ProxySpec
+
+	ServicePorts map[string]int32  // Service port by listener name, where it is not the listener's own port
+	ExtraLabels  map[string]string // added to the metadata of every published object, never to a selector
+	DrainOnStop  bool              // a stopping pod keeps accepting connections for preStopWaitSeconds before Praxis stops, until its endpoints are gone
+
+	// RollOnlyForStartupSettings has the startup revision hash what Praxis applies only when it starts: each rendered listener as it
+	// is bound, without its filter chains, whether the chains it runs hold a compression filter and the rendered admin, logging
+	// and telemetry blocks, besides the image, environment, identity and token projections. A change to the chains a listener
+	// runs or to the insecure options then reloads in place. Off, the startup revision is the one a Proxy has:
+	// computeStartupRevision of the spec, which hashes its listeners, admin and insecure options whole, and its logging and
+	// telemetry.
+	RollOnlyForStartupSettings bool
+	// KeepRolloutRestart keeps the kubectl.kubernetes.io/restartedAt stamp kubectl rollout restart puts on the pod template when
+	// the publisher rewrites the template, so a restart rolls the pods. Off, the rewrite drops the stamp, as for a Proxy.
+	KeepRolloutRestart bool
 }
 
 // Validate reports why the workload cannot be published; it is empty when it can.
@@ -27,7 +48,73 @@ func (w *Workload) Validate() []string {
 	if w.Spec == nil {
 		return []string{"spec: required"}
 	}
-	return validateProxySpec(w.Spec)
+	findings := append(validateProxySpec(w.Spec), w.servicePortFindings()...)
+	return append(findings, w.extraLabelFindings()...)
+}
+
+// maxPort is the highest port a Service takes.
+const maxPort = 65535
+
+// servicePort returns the port the Service exposes a listener on.
+func (w *Workload) servicePort(listener *praxisv1alpha1.Listener) int32 {
+	if port := w.ServicePorts[listener.Name]; port != 0 {
+		return port
+	}
+	return listener.Port
+}
+
+// servicePortFindings reports the Service ports that name no listener, are out of range or collide.
+func (w *Workload) servicePortFindings() []string {
+	if len(w.ServicePorts) == 0 {
+		return nil
+	}
+	var findings []string
+	listeners := make(map[string]bool, len(w.Spec.Listeners))
+	takenBy := make(map[int32]string, len(w.Spec.Listeners))
+	for i := range w.Spec.Listeners {
+		listener := &w.Spec.Listeners[i]
+		listeners[listener.Name] = true
+		port := w.servicePort(listener)
+		switch other, taken := takenBy[port]; {
+		case port < 1 || port > maxPort:
+			findings = append(findings, fmt.Sprintf("listener %q: service port %d is out of range", listener.Name, port))
+		case taken:
+			findings = append(findings, fmt.Sprintf("listener %q: service port %d is already taken by listener %q", listener.Name, port, other))
+		default:
+			takenBy[port] = listener.Name
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(w.ServicePorts)) {
+		if !listeners[name] {
+			findings = append(findings, fmt.Sprintf("service port for %q: no such listener", name))
+		}
+	}
+	return findings
+}
+
+// extraLabelFindings reports the extra labels the API server would refuse on every write.
+func (w *Workload) extraLabelFindings() []string {
+	var findings []string
+	for _, key := range slices.Sorted(maps.Keys(w.ExtraLabels)) {
+		problems := append(validation.IsQualifiedName(key), validation.IsValidLabelValue(w.ExtraLabels[key])...)
+		if len(problems) > 0 {
+			findings = append(findings, fmt.Sprintf("extra label %q: %s", key, strings.Join(problems, "; ")))
+		}
+	}
+	return findings
+}
+
+// addExtraLabels merges the extra labels into a published object's own.
+func (w *Workload) addExtraLabels(obj metav1.Object) {
+	if len(w.ExtraLabels) == 0 {
+		return
+	}
+	labels := obj.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	maps.Copy(labels, w.ExtraLabels)
+	obj.SetLabels(labels)
 }
 
 // rendersReadinessListener reports whether the config carries the readiness listener: when no spec listener answers the
@@ -36,17 +123,36 @@ func (w *Workload) rendersReadinessListener(primary corev1.IPFamily) bool {
 	return podIPListener(w.Spec, primary) == nil
 }
 
+// preStopWaitSeconds is how long a stopping pod of a workload with DrainOnStop keeps accepting connections before Praxis gets
+// SIGTERM and refuses new ones: in the timed rollouts every refused connection came within 1.0 s of the pod's deletion, while
+// kube-proxy, syncing at most once a second, still sent it some; five times that leaves room for a slower sync.
+const preStopWaitSeconds = 5
+
+// stopping returns the container's lifecycle and the pod's termination grace period: with DrainOnStop, a preStop sleep, and a
+// grace period that adds the sleep to the 30 s Praxis has after SIGTERM, its 5 s drain and the shutdown of its runtimes.
+func (w *Workload) stopping() (*corev1.Lifecycle, int64) {
+	if !w.DrainOnStop {
+		return nil, defaultTerminationGracePeriod
+	}
+	// the sleep action, beta and on by default from kubernetes 1.30, needs nothing from the image
+	preStop := &corev1.LifecycleHandler{Sleep: &corev1.SleepAction{Seconds: preStopWaitSeconds}}
+	return &corev1.Lifecycle{PreStop: preStop}, defaultTerminationGracePeriod + preStopWaitSeconds
+}
+
 // podLabels returns a copy, so no two published objects share a map.
 func (w *Workload) podLabels() map[string]string {
 	return maps.Clone(w.Labels)
 }
 
-// WorkloadPublisher publishes a Workload: after Workload.Validate, call Render, ResolveReferences, ServiceFamilyConflict and Publish in that order.
+// WorkloadPublisher publishes a Workload: after Workload.Validate, call Render, ResolveReferences, ServiceFamilyConflict, Publish and Readiness in that order.
 type WorkloadPublisher struct {
 	client.Client
 	// APIReader reads the referenced Secrets, ConfigMaps and ServiceAccounts straight from the API server, as ProxyReconciler.APIReader does
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
+
+	// metrics counts the failed child writes FailedPublication is asked about; nil counts on the process's own recorder
+	metrics *metricsRecorder
 
 	// renderFrom is what Render reads the spec's references through; nil reads through the client. The Proxy controller
 	// sets its snapshot of the Policies it looked up, so the config and the status it reports come of the same reads.
@@ -57,6 +163,26 @@ type WorkloadPublisher struct {
 type RenderedWorkload struct {
 	config  *renderedConfig
 	primary corev1.IPFamily
+}
+
+// OversizedConfigMap returns how to report a rendered config, or its policy documents, that the ConfigMap they are
+// published in cannot hold, as a Proxy reports its own; ok is false when both fit.
+func (r *RenderedWorkload) OversizedConfigMap() (failure PublicationFailure, ok bool) {
+	if err := validateConfigMapSizes(r.config.Config, r.config.PolicyDocuments); err != nil {
+		return PublicationFailure{Reason: reasonConfigMapSizeLimitExceeded, Message: err.Error()}, true
+	}
+	return PublicationFailure{}, false
+}
+
+// WorkloadReadiness is what the published Deployment reports.
+type WorkloadReadiness struct {
+	DeploymentFound bool
+	DesiredReplicas int32
+	UpdatedReplicas int32
+	ReadyReplicas   int32
+	Ready           bool // every desired replica runs the current startup settings and is ready
+	// RolloutFailure is what a status message says stopped the rollout; empty while nothing has
+	RolloutFailure string
 }
 
 // PublishResult is what Publish leaves for a later publish to finish.
@@ -75,6 +201,40 @@ type publishError struct {
 func (e *publishError) Error() string { return e.err.Error() }
 
 func (e *publishError) Unwrap() error { return e.err }
+
+const (
+	// reasonConfigMapSizeLimitExceeded reports a config, or its policy documents, that a ConfigMap cannot hold.
+	reasonConfigMapSizeLimitExceeded = "ConfigMapSizeLimitExceeded"
+	// reasonPublicationFailed reports a failed child write of a stage that has no reason of its own.
+	reasonPublicationFailed = "PublicationFailed"
+)
+
+// PublicationFailure is how a Programmed condition reports what stopped a publication: a child write that failed, or a
+// config its ConfigMap cannot hold.
+type PublicationFailure struct {
+	Reason  string // names the child and is stable, as ConfigMapPublicationFailed is
+	Message string // names the stage and leaves out what the API server said of it
+}
+
+// FailedPublication counts the child write that stopped a Publish, by its stage, and returns how to report it, as the
+// Proxy controller counts and reports its own. For an error that is not a failed child write, ok is false and nothing is
+// counted: the caller decides which of them are failures, so a write it retries as a lost race is not asked about.
+func (r *WorkloadPublisher) FailedPublication(err error) (failure PublicationFailure, ok bool) {
+	failed, ok := errors.AsType[*publishError](err)
+	if !ok {
+		return PublicationFailure{}, false
+	}
+	recorder := r.metrics
+	if recorder == nil {
+		recorder = defaultMetrics
+	}
+	recorder.recordPublicationFailure(failed.stage)
+	reason, known := publicationFailureReasons[failed.stage]
+	if !known {
+		reason = reasonPublicationFailed
+	}
+	return PublicationFailure{Reason: reason, Message: publicationFailureMessage(failed.stage)}, true
+}
 
 // Render renders the workload's Praxis configuration; renderErr reports a spec that does not render, err a failed read.
 func (r *WorkloadPublisher) Render(ctx context.Context, workload *Workload) (rendered *RenderedWorkload, renderErr, err error) {
@@ -183,7 +343,69 @@ func (r *WorkloadPublisher) Publish(ctx context.Context, workload *Workload, ren
 	return PublishResult{PrunePending: pending}, nil
 }
 
-// startupRevision hashes the settings that need a Praxis restart: the spec's, as computeStartupRevision hashes them.
+// progressDeadlineExceeded is what a status message says of a rollout that stalled.
+const progressDeadlineExceeded = "Deployment progress deadline exceeded"
+
+// rolloutStalled reports a Deployment that gave up on rolling out its current generation.
+func rolloutStalled(deploy *appsv1.Deployment) bool {
+	return deploy.Status.ObservedGeneration >= deploy.Generation &&
+		slices.ContainsFunc(deploy.Status.Conditions, func(condition appsv1.DeploymentCondition) bool {
+			return condition.Type == appsv1.DeploymentProgressing && condition.Status == corev1.ConditionFalse &&
+				condition.Reason == "ProgressDeadlineExceeded"
+		})
+}
+
+// Readiness reads how far the published Deployment has rolled out to what Render rendered.
+func (r *WorkloadPublisher) Readiness(ctx context.Context, workload *Workload, rendered *RenderedWorkload) (WorkloadReadiness, error) {
+	return r.readiness(ctx, workload, func() (string, error) { return r.startupRevision(workload, rendered) })
+}
+
+// readiness reads how far the published Deployment has rolled out to the startup revision startup returns, which it asks for
+// only once it has found the Deployment.
+func (r *WorkloadPublisher) readiness(ctx context.Context, workload *Workload, startup func() (string, error)) (WorkloadReadiness, error) {
+	var deploy appsv1.Deployment
+	key := client.ObjectKey{Namespace: workload.Namespace, Name: workload.Name}
+	if err := r.Get(ctx, key, &deploy); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return WorkloadReadiness{}, fmt.Errorf("get deployment: %w", err)
+		}
+		return WorkloadReadiness{}, nil
+	}
+	desired := int32(1)
+	if workload.Spec.Replicas != nil {
+		desired = *workload.Spec.Replicas
+	}
+	startupRevision, err := startup()
+	if err != nil {
+		return WorkloadReadiness{}, err
+	}
+	failure := ""
+	if rolloutStalled(&deploy) {
+		failure = progressDeadlineExceeded
+	}
+	return WorkloadReadiness{
+		DeploymentFound: true,
+		DesiredReplicas: desired,
+		UpdatedReplicas: deploy.Status.UpdatedReplicas,
+		ReadyReplicas:   deploy.Status.ReadyReplicas,
+		RolloutFailure:  failure,
+		Ready: deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == desired &&
+			deploy.Spec.Template.Annotations[startupRevisionAnnotation] == startupRevision &&
+			deploy.Status.ObservedGeneration >= deploy.Generation &&
+			deploy.Status.UpdatedReplicas == desired &&
+			deploy.Status.ReadyReplicas == desired &&
+			deploy.Status.UnavailableReplicas == 0 &&
+			hasDesiredTokenProjections(&deploy, workload.Spec),
+	}, nil
+}
+
+// startupRevision hashes the settings that need a Praxis restart: the spec's, as computeStartupRevision hashes them, unless the
+// workload rolls only for startup settings. Then it hashes what Praxis reads only when it starts: the startup part of the
+// rendered config, its image and environment, and the pod's identity and token projections.
 func (r *WorkloadPublisher) startupRevision(workload *Workload, rendered *RenderedWorkload) (string, error) {
-	return startupRevisionWithTokens(workload.Spec, rendered.config.TokenProjections)
+	if !workload.RollOnlyForStartupSettings {
+		return startupRevisionWithTokens(workload.Spec, rendered.config.TokenProjections)
+	}
+	return computeRevision(rendered.config.Startup, workload.Spec.Image, workload.Spec.SecretEnv,
+		workload.Spec.ServiceAccountName, rendered.config.TokenProjections)
 }

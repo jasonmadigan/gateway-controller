@@ -18,13 +18,22 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	return scheme
 }
 
+// a nil manager shows the options are checked before anything is registered.
+func TestAddToManagerRejectsInvalidOptions(t *testing.T) {
+	t.Parallel()
+
+	if err := AddToManager(nil, Options{}); err == nil {
+		t.Fatal("AddToManager accepted options without a proxy image")
+	}
+}
+
 func TestAddToSchemeRegistersTheLayerKinds(t *testing.T) {
 	t.Parallel()
 
 	scheme := testScheme(t)
 
 	groupVersion := schema.GroupVersion(gatewayv1.GroupVersion)
-	for _, kind := range []string{"GatewayClass"} {
+	for _, kind := range []string{"GatewayClass", "Gateway"} {
 		if gvk := groupVersion.WithKind(kind); !scheme.Recognizes(gvk) {
 			t.Errorf("scheme does not recognise %s", gvk)
 		}

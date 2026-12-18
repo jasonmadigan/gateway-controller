@@ -439,6 +439,11 @@ type renderedConfig struct {
 	// instead of projecting a shared source twice into duplicate volumes.
 	// Internal render bookkeeping.
 	chainPolicyFiles map[string][]praxisv1alpha1.FileReference
+
+	// Startup is the part of the configuration Praxis applies only
+	// when it starts, which the startup revision of a workload that
+	// rolls only for startup settings hashes.
+	Startup startupConfig
 }
 
 // policyRenderKey identifies a cached policyRender by the Policy's identity and
@@ -579,6 +584,7 @@ func renderProxyConfig(ctx context.Context, reader client.Reader, proxy *Workloa
 		chain := readinessFilterChain(spec)
 		cfg.FilterChains = append(cfg.FilterChains, chain)
 	}
+	rendered.Startup = startupSettings(&cfg)
 
 	out, err := marshalConfig(cfg)
 	if err != nil {
@@ -1303,4 +1309,45 @@ func startupRevisionWithTokens(spec *praxisv1alpha1.ProxySpec, tokens []serviceA
 		inputs = append(inputs, telemetry)
 	}
 	return computeRevision(inputs...)
+}
+
+// compressionFilterType is the filter whose presence in a listener's pipeline Praxis applies only at startup.
+const compressionFilterType = "compression"
+
+// startupConfig is the part of a rendered config Praxis applies only when it starts: a reload builds each bound listener a new
+// pipeline from its filter chains and the insecure options, sets module log levels and filter timing, and leaves the rest as it
+// was. The log stream and trace export are set up once, with the process.
+type startupConfig struct {
+	Admin     *nativeAdmin      `json:"admin,omitempty"`
+	Logging   *nativeLogging    `json:"logging,omitempty"`
+	Telemetry *nativeTelemetry  `json:"telemetry,omitempty"`
+	Listeners []startupListener `json:"listeners"`
+}
+
+// startupListener is a rendered listener as it is bound: all of it but its filter chains, and whether its pipeline compresses,
+// as pingora registers its compression module only when the listener starts.
+type startupListener struct {
+	nativeListener
+	Compression bool `json:"compression,omitempty"`
+}
+
+// startupSettings returns the startup config of a rendered config, its listeners in name order, as Praxis pairs them by name.
+func startupSettings(cfg *nativeConfig) startupConfig {
+	compresses := make(map[string]bool, len(cfg.FilterChains))
+	for _, chain := range cfg.FilterChains {
+		compresses[chain.Name] = slices.ContainsFunc(chain.Filters, func(filter map[string]any) bool {
+			return filter["filter"] == compressionFilterType
+		})
+	}
+	startup := startupConfig{Admin: cfg.Admin, Telemetry: cfg.Telemetry, Listeners: make([]startupListener, 0, len(cfg.Listeners))}
+	if cfg.Runtime != nil {
+		startup.Logging = cfg.Runtime.Logging
+	}
+	for _, listener := range cfg.Listeners {
+		compression := slices.ContainsFunc(listener.FilterChains, func(chain string) bool { return compresses[chain] })
+		listener.FilterChains = nil
+		startup.Listeners = append(startup.Listeners, startupListener{nativeListener: listener, Compression: compression})
+	}
+	slices.SortFunc(startup.Listeners, func(a, b startupListener) int { return strings.Compare(a.Name, b.Name) })
+	return startup
 }

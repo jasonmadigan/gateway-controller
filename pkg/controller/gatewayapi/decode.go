@@ -17,6 +17,7 @@ import (
 // reads go to the apiserver.
 var (
 	gatewayClassKind = schema.GroupVersion(gatewayv1.GroupVersion).WithKind("GatewayClass")
+	gatewayKind      = schema.GroupVersion(gatewayv1.GroupVersion).WithKind(kindGateway)
 )
 
 // raw returns an empty object of the kind, to read one into.
@@ -24,6 +25,13 @@ func raw(kind schema.GroupVersionKind) *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(kind)
 	return obj
+}
+
+// rawList returns an empty list of the kind, to read some into.
+func rawList(kind schema.GroupVersionKind) *unstructured.UnstructuredList {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(kind.GroupVersion().WithKind(kind.Kind + "List"))
+	return list
 }
 
 // decode converts a raw object into the layer's type.
@@ -50,4 +58,19 @@ func decodeLoose[T any, PT interface {
 	}
 	decoded, err := decode[T, PT](rawObj)
 	return decoded, err == nil
+}
+
+// rawIndexer indexes raw objects by what keys reads from them as the layer's
+// type.
+func rawIndexer[T any, PT interface {
+	*T
+	client.Object
+}](keys func(PT) []string) client.IndexerFunc {
+	return func(obj client.Object) []string {
+		decoded, ok := decodeLoose[T, PT](obj)
+		if !ok {
+			return nil
+		}
+		return keys(decoded)
+	}
 }

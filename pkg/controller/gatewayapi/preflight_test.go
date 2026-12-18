@@ -57,6 +57,7 @@ func TestUnservedResources(t *testing.T) {
 			served: nil,
 			want: []string{
 				"gatewayclasses.v1.gateway.networking.k8s.io",
+				"gateways.v1.gateway.networking.k8s.io",
 			},
 		},
 	}

@@ -19,7 +19,7 @@ func requeueConflicts(result ctrl.Result, err error) (ctrl.Result, error) {
 	if err == nil || !onlyConflicts(err) {
 		return result, err
 	}
-	return ctrl.Result{RequeueAfter: conflictRetry}, nil
+	return ctrl.Result{RequeueAfter: sooner(result.RequeueAfter, conflictRetry)}, nil
 }
 
 // onlyConflicts reports an error made of lost optimistic-lock races alone,

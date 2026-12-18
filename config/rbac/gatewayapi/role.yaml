@@ -5,6 +5,29 @@ metadata:
   name: gatewayapi-manager-role
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - update
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - update
+  - watch
+- apiGroups:
   - authorization.k8s.io
   resources:
   - selfsubjectaccessreviews
@@ -14,6 +37,7 @@ rules:
   - gateway.networking.k8s.io
   resources:
   - gatewayclasses
+  - gateways
   verbs:
   - get
   - list
@@ -22,5 +46,12 @@ rules:
   - gateway.networking.k8s.io
   resources:
   - gatewayclasses/status
+  - gateways/status
   verbs:
   - patch
+- apiGroups:
+  - gateway.networking.k8s.io
+  resources:
+  - gateways/finalizers
+  verbs:
+  - update

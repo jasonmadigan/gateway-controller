@@ -36,7 +36,7 @@ func main() {
 	var enableGatewayAPI bool
 
 	flag.StringVar(&praxisImage, "praxis-image", aigateway.ResolveImage(os.Getenv(aigateway.ImageEnvVar)),
-		"The Praxis runtime image rendered into the Proxy resources the AIGateway controller owns. "+
+		"The Praxis runtime image Gateways run and the AIGateway controller renders into the Proxy resources it owns. "+
 			"Defaults to "+aigateway.ImageEnvVar+" when set, otherwise to the image this build was pinned to.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
 		"The address the metrics endpoint binds to. Serves plain HTTP; :8080 is the "+
@@ -88,7 +88,7 @@ func main() {
 	ctx := ctrl.SetupSignalHandler()
 
 	if enableGatewayAPI {
-		if err := addGatewayAPI(ctx, mgr, gatewayapi.Options{}); err != nil {
+		if err := addGatewayAPI(ctx, mgr, gatewayAPIOptions(praxisImage)); err != nil {
 			setupLog.Error(err, "unable to add gateway api controllers")
 			os.Exit(1)
 		}
@@ -108,6 +108,11 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// gatewayAPIOptions gives gateways the image resolved for --praxis-image.
+func gatewayAPIOptions(praxisImage string) gatewayapi.Options {
+	return gatewayapi.Options{ProxyImage: praxisImage}
 }
 
 // addGatewayAPI registers the gateway api layer, unless the cluster cannot run

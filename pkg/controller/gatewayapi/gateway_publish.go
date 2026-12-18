@@ -1,0 +1,355 @@
+package gatewayapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/praxis"
+)
+
+// how soon to look again at what no watch reports
+const (
+	// a name another owner holds, which stays taken until someone acts
+	clashPoll = 30 * time.Second
+	// a configmap of a superseded mount layout, which goes once the deployment
+	// has rolled out: its status normally brings the next pass, and this backs
+	// that up, as the proxy controller does
+	prunePoll = 15 * time.Second
+)
+
+// sooner returns the shorter of two retry intervals, zero being none.
+func sooner(retry, other time.Duration) time.Duration {
+	if retry == 0 || other < retry {
+		return other
+	}
+	return retry
+}
+
+// programming is how far publishing a gateway got.
+type programming struct {
+	// reason is why the gateway is not programmed. empty when it is.
+	reason  gatewayv1.GatewayConditionReason
+	message string
+	// unserved says why each listener that is not served is not
+	unserved map[gatewayv1.SectionName]string
+	// retry is set when nothing watched will tell that the cause has gone
+	retry time.Duration
+	// err is returned once the status is written, so the reconcile is retried
+	err error
+}
+
+func invalid(message string) programming {
+	return programming{reason: gatewayv1.GatewayReasonInvalid, message: message}
+}
+
+func pending(message string) programming {
+	return programming{reason: gatewayv1.GatewayReasonPending, message: message}
+}
+
+func (p programming) condition() metav1.Condition {
+	if p.reason == "" {
+		return metav1.Condition{
+			Type:    string(gatewayv1.GatewayConditionProgrammed),
+			Status:  metav1.ConditionTrue,
+			Reason:  string(gatewayv1.GatewayReasonProgrammed),
+			Message: "The proxy is ready and has an address",
+		}
+	}
+	return metav1.Condition{
+		Type:    string(gatewayv1.GatewayConditionProgrammed),
+		Status:  metav1.ConditionFalse,
+		Reason:  string(p.reason),
+		Message: p.message,
+	}
+}
+
+// program compiles what attach decided, publishes it and reports how far it
+// got. whatever stops a new config, the one published before goes on serving,
+// unless no listener is valid and there is nothing left to serve.
+func (r *GatewayReconciler) program(ctx context.Context, gateway *gatewayv1.Gateway,
+	attached *attach.Output,
+) (programming, error) {
+	compiled, err := r.Compile(attached.Gateway, compile.Options{Image: r.ProxyImage})
+	if err != nil {
+		// compile is pure, so a retry would fail the same way: the next
+		// change to the gateway is what brings another pass
+		logf.FromContext(ctx).Error(err, "compile gateway")
+		outcome := invalid("The proxy configuration could not be generated: " + err.Error())
+		outcome.unserved = unservedListeners(attached, nil)
+		return outcome, nil
+	}
+
+	outcome, err := r.publishCompiled(ctx, gateway, attached, compiled)
+	outcome.unserved = unservedListeners(attached, compiled)
+	return outcome, err
+}
+
+// publishCompiled publishes what compile made of the gateway.
+func (r *GatewayReconciler) publishCompiled(ctx context.Context, gateway *gatewayv1.Gateway, attached *attach.Output,
+	compiled *compile.Output,
+) (programming, error) {
+	if compiled.Spec == nil {
+		// a workload left in place would go on serving listeners that are gone
+		if err := r.unpublish(ctx, client.ObjectKeyFromObject(gateway), nil); err != nil {
+			return programming{}, err
+		}
+		switch {
+		case attached.Gateway == nil || len(attached.Gateway.Ports) == 0:
+			return invalid("No listener can be served, so there is nothing to serve: each listener's status says why"), nil
+		}
+		return invalid("No valid listener compiles to Praxis configuration, so there is nothing to serve"), nil
+	}
+
+	workload := gatewayWorkload(gateway, compiled)
+	outcome, err := r.publish(ctx, gateway, workload)
+	return outcome, err
+}
+
+// publish takes the workload through the publisher's steps, in its order, and
+// reports the one that stopped it. the gateway is programmed only when the
+// config is written and the workload is ready on its current startup
+// settings; the caller adds the address.
+func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gateway, workload *praxis.Workload) (programming, error) {
+	if problems := workload.Validate(); len(problems) > 0 {
+		return invalid(strings.Join(problems, "; ")), nil
+	}
+
+	publisher := r.publisher()
+	rendered, renderErr, err := publisher.Render(ctx, workload)
+	if err != nil {
+		return programming{}, err
+	}
+	if renderErr != nil {
+		return invalid(renderErr.Error()), nil
+	}
+
+	if unresolved := publisher.ResolveReferences(ctx, workload, rendered); len(unresolved) > 0 {
+		outcome := pending(strings.Join(unresolved, "; "))
+		return outcome, nil
+	}
+
+	conflict, err := publisher.ServiceFamilyConflict(ctx, workload)
+	if err != nil {
+		return programming{}, err
+	}
+	if conflict != nil {
+		// of a service the gateway controls: one it does not is left to the
+		// publisher's ownership guard, and reported as held
+		return invalid(conflict.Error()), nil
+	}
+
+	// found before any of the workload is written and reported once, as a
+	// proxy's is: the api server would refuse it on every retry
+	if failure, oversized := rendered.OversizedConfigMap(); oversized {
+		return programming{reason: gatewayv1.GatewayConditionReason(failure.Reason), message: failure.Message}, nil
+	}
+
+	published, err := publisher.Publish(ctx, workload, rendered)
+	if err != nil {
+		return r.refused(ctx, gateway, err)
+	}
+	// the workload of a class the gateway has left serves until this one is
+	// published
+	if err := r.unpublishOthers(ctx, gateway, workload.Name); err != nil {
+		return programming{}, err
+	}
+
+	readiness, err := publisher.Readiness(ctx, workload, rendered)
+	if err != nil {
+		return programming{}, err
+	}
+
+	outcome := programming{}
+	if published.PrunePending {
+		outcome.retry = prunePoll
+	}
+	// as a proxy's status says of its own deployment
+	stalled := ""
+	if readiness.RolloutFailure != "" {
+		stalled = ". " + readiness.RolloutFailure
+	}
+	if !readiness.Ready {
+		outcome.reason = gatewayv1.GatewayReasonPending
+		outcome.message = fmt.Sprintf("Waiting for the proxy: %d of %d replicas ready",
+			readiness.ReadyReplicas, readiness.DesiredReplicas) + stalled
+	}
+	return outcome, nil
+}
+
+// clash reports a name another owner holds: the gateway is valid, but what it
+// needs cannot be created.
+func clash(held string) programming {
+	return programming{reason: gatewayv1.GatewayReasonNoResources, message: held, retry: clashPoll}
+}
+
+// refused tells a publish error the gateway has to report from one to retry.
+// a name another owner holds is reported as held, and a write that lost a
+// race is retried and nothing more: neither is a failed write. any other
+// child write that failed is counted and reported by the stage it failed at,
+// as a proxy's is, and retried: what the api server said of it stays in the
+// log.
+func (r *GatewayReconciler) refused(ctx context.Context, gateway *gatewayv1.Gateway, publishErr error) (programming, error) {
+	if apierrors.IsConflict(publishErr) {
+		held, err := r.conflictHolder(ctx, gateway, publishErr)
+		if err != nil {
+			return programming{}, err
+		}
+		if held == "" {
+			return programming{}, publishErr
+		}
+		return clash(held), nil
+	}
+	failure, ok := r.publisher().FailedPublication(publishErr)
+	if !ok {
+		return programming{}, publishErr
+	}
+	return programming{reason: gatewayv1.GatewayConditionReason(failure.Reason), message: failure.Message, err: publishErr}, nil
+}
+
+// conflictHolder describes the object a conflict names when the gateway does
+// not control it. the publisher's ownership guard and a lost update are both
+// conflicts, and only the first is the gateway's to report.
+func (r *GatewayReconciler) conflictHolder(ctx context.Context, gateway *gatewayv1.Gateway, conflict error) (string, error) {
+	status, ok := errors.AsType[*apierrors.StatusError](conflict)
+	if !ok || status.ErrStatus.Details == nil {
+		return "", nil
+	}
+
+	var (
+		obj  client.Object
+		kind string
+	)
+	switch status.ErrStatus.Details.Kind {
+	case "configmaps":
+		obj, kind = &corev1.ConfigMap{}, "ConfigMap"
+	case "deployments":
+		obj, kind = &appsv1.Deployment{}, "Deployment"
+	case "services":
+		obj, kind = &corev1.Service{}, kindService
+	default:
+		return "", nil
+	}
+	return r.heldBy(ctx, gateway, obj, kind, status.ErrStatus.Details.Name)
+}
+
+// heldBy describes who controls the object of that name in the gateway's
+// namespace. empty when the gateway does, or when there is no such object.
+func (r *GatewayReconciler) heldBy(ctx context.Context, gateway *gatewayv1.Gateway, obj client.Object, kind, name string) (string, error) {
+	err := r.Get(ctx, types.NamespacedName{Namespace: gateway.Namespace, Name: name}, obj)
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get %s %s: %w", kind, name, err)
+	}
+	if metav1.IsControlledBy(obj, gateway) {
+		return "", nil
+	}
+
+	owner := "has no controller"
+	if ref := metav1.GetControllerOf(obj); ref != nil {
+		owner = fmt.Sprintf("is controlled by %s %q", ref.Kind, ref.Name)
+	}
+	return fmt.Sprintf("%s %q exists and %s: the Gateway does not adopt or overwrite it", kind, name, owner), nil
+}
+
+// addresses reads what the load balancer gave the published service. one the
+// gateway does not control, or one on its way out, gives it nothing.
+func (r *GatewayReconciler) addresses(ctx context.Context, gateway *gatewayv1.Gateway) ([]gatewayv1.GatewayStatusAddress, error) {
+	var service corev1.Service
+	key := types.NamespacedName{Namespace: gateway.Namespace, Name: gatewayWorkloadName(gateway)}
+	err := r.Get(ctx, key, &service)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get service: %w", err)
+	}
+	if !metav1.IsControlledBy(&service, gateway) || !service.DeletionTimestamp.IsZero() {
+		return nil, nil
+	}
+	return serviceAddresses(&service), nil
+}
+
+// unpublish deletes what the layer published for the gateway of that name.
+// the names follow the class, which a gateway that has left it no longer
+// tells, so the objects are found by their controller in the manager's
+// cache, which holds the services and deployments that carry the managed-by
+// label and the metadata of configmaps. each delete is of the object as read:
+// one changed since, orphaned by a deletion that asked for that for example,
+// conflicts and is looked at again. keep, when set, spares what it reports.
+func (r *GatewayReconciler) unpublish(ctx context.Context, gateway types.NamespacedName, keep func(client.Object) bool) error {
+	configMaps := &metav1.PartialObjectMetadataList{}
+	configMaps.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMapList"))
+	var errs []error
+	for _, list := range []client.ObjectList{&corev1.ServiceList{}, &appsv1.DeploymentList{}, configMaps} {
+		err := r.cache.List(ctx, list, client.InNamespace(gateway.Namespace),
+			client.MatchingFields{indexOwnerGateway: gateway.Name})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("list published %T: %w", list, err))
+			continue
+		}
+		items, err := meta.ExtractList(list)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read published %T: %w", list, err))
+			continue
+		}
+		for _, item := range items {
+			obj, ok := item.(client.Object)
+			if !ok || !obj.GetDeletionTimestamp().IsZero() || (keep != nil && keep(obj)) {
+				continue
+			}
+			if partial, ok := obj.(*metav1.PartialObjectMetadata); ok {
+				// an item of a list does not say its kind, which the delete needs
+				partial.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
+			}
+			err := r.Delete(ctx, obj, client.Preconditions{
+				UID:             new(obj.GetUID()),
+				ResourceVersion: new(obj.GetResourceVersion()),
+			})
+			if client.IgnoreNotFound(err) != nil {
+				errs = append(errs, fmt.Errorf("delete published %T %s: %w", obj, obj.GetName(), err))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// unpublishOthers deletes what the gateway published under a workload name
+// other than this one, which a move to another class of this controller
+// leaves behind. what it does not control stays.
+func (r *GatewayReconciler) unpublishOthers(ctx context.Context, gateway *gatewayv1.Gateway, workload string) error {
+	return r.unpublish(ctx, client.ObjectKeyFromObject(gateway), func(obj client.Object) bool {
+		if !metav1.IsControlledBy(obj, gateway) {
+			return true
+		}
+		name := obj.GetName()
+		// configmaps are listed as metadata
+		if _, ok := obj.(*metav1.PartialObjectMetadata); !ok {
+			return name == workload
+		}
+		// the workload's configmaps, with those of an earlier mount layout,
+		// which pruneOrphanConfigMaps deletes once the deployment has rolled out
+		for _, base := range []string{workload + "-config", workload + "-policies"} {
+			if name == base || strings.HasPrefix(name, base+"-") {
+				return true
+			}
+		}
+		return false
+	})
+}

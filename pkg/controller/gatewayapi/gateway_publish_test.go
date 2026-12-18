@@ -1,0 +1,212 @@
+package gatewayapi
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+)
+
+// refusing fails the creation of objects of the child's kind for as long as
+// on is set.
+func refusing(on *bool, child client.Object, refusal error) interceptor.Funcs {
+	return interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if *on && reflect.TypeOf(obj) == reflect.TypeOf(child) {
+				return refusal
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}
+}
+
+// a child write the api server refuses is reported on the gateway by the stage
+// it failed at, as a proxy reports its own, with nothing of what the api server
+// said of it, and returned for a retry. the pass that gets through no longer
+// says so.
+func TestReconcileReportsAFailedChildWrite(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		child   client.Object
+		refusal error
+		reason  string
+		stage   string
+	}{
+		{
+			name:  "the config, refused by an admission policy",
+			child: &corev1.ConfigMap{},
+			refusal: apierrors.NewForbidden(corev1.Resource("configmaps"), testWorkload,
+				errors.New("a policy of the cluster's says no")),
+			reason: "ConfigMapPublicationFailed", stage: "configmap",
+		},
+		{
+			name:    "the deployment, with the api server away",
+			child:   &appsv1.Deployment{},
+			refusal: apierrors.NewServiceUnavailable("etcd is unavailable"),
+			reason:  "DeploymentPublicationFailed", stage: "deployment",
+		},
+		{
+			name:  "the service, called invalid",
+			child: &corev1.Service{},
+			refusal: apierrors.NewInvalid(schema.GroupKind{Kind: kindService}, testWorkload,
+				field.ErrorList{field.Invalid(field.NewPath("spec", "ports"), 8080, "is taken")}),
+			reason: "ServicePublicationFailed", stage: "service",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			refuses := true
+			c := workloadClient(t, refusing(&refuses, tt.child, tt.refusal), testGateway())
+			tr := &translation{}
+
+			if _, err := reconcileGateway(t, c, tr); !errors.Is(err, tt.refusal) {
+				t.Fatalf("Reconcile() error = %v, want the refused write returned for a retry", err)
+			}
+			programmed := requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse,
+				gatewayv1.GatewayConditionReason(tt.reason), gatewayv1.ListenerReasonPending)
+			if want := "Publication failed at stage " + tt.stage + ". The controller will retry."; programmed.Message != want {
+				t.Errorf("message = %q, want %q", programmed.Message, want)
+			}
+
+			refuses = false
+			mustReconcileGateway(t, c, tr)
+			requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonPending,
+				gatewayv1.ListenerReasonPending)
+		})
+	}
+}
+
+// a config its configmap could not hold is found before any of the workload
+// is written and reported once, as a proxy's is: the api server would refuse
+// it on every retry
+func TestReconcileFindsAConfigTooLargeBeforeWritingIt(t *testing.T) {
+	t.Parallel()
+
+	var writes sent
+	c := workloadClient(t, writes.funcs(), testGateway())
+	tr := &translation{}
+	mustReconcileGateway(t, c, tr)
+	written := writes.creates + writes.updates + writes.deletes
+
+	tr.compiled = compiledListener("")
+	tr.compiled.Spec.FilterChains[0].Filters[0].InlineFilter.Config = &runtime.RawExtension{
+		Raw: []byte(`{"body":"` + strings.Repeat("a", corev1.MaxSecretSize) + `"}`),
+	}
+	mustReconcileGateway(t, c, tr)
+
+	programmed := requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, "ConfigMapSizeLimitExceeded",
+		gatewayv1.ListenerReasonPending)
+	if !strings.Contains(programmed.Message, "ConfigMap requires") || !strings.Contains(programmed.Message, "limit is 1048576 bytes") {
+		t.Errorf("message = %q, want the size asked for and the limit", programmed.Message)
+	}
+	if got := writes.creates + writes.updates + writes.deletes; got != written {
+		t.Errorf("%d writes for a config that cannot be published, want none: what was published goes on serving", got-written)
+	}
+}
+
+// a rollout the deployment gave up on is said on the gateway, as on a proxy
+func TestReconcileSaysWhenTheRolloutStalled(t *testing.T) {
+	t.Parallel()
+
+	c := workloadClient(t, interceptor.Funcs{}, testGateway())
+	tr := &translation{}
+	mustReconcileGateway(t, c, tr)
+
+	deploy := stored(t, c, &appsv1.Deployment{}, testWorkloadKey)
+	deploy.Status.ObservedGeneration = deploy.Generation
+	deploy.Status.Conditions = []appsv1.DeploymentCondition{{
+		Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded",
+	}}
+	if err := c.Status().Update(t.Context(), deploy); err != nil {
+		t.Fatalf("report the stalled rollout: %v", err)
+	}
+	mustReconcileGateway(t, c, tr)
+
+	programmed := requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonPending,
+		gatewayv1.ListenerReasonPending)
+	if !strings.Contains(programmed.Message, "replicas ready. Deployment progress deadline exceeded") {
+		t.Errorf("message = %q, want it to say the rollout stalled", programmed.Message)
+	}
+}
+
+// only what is reported as a failed write is counted as one: a name another
+// owner holds and a write that lost a race are not. it is not parallel, as it
+// reads the process's own metrics, which the parallel tests add to.
+func TestReconcileCountsOnlyTheWritesItReportsAsFailed(t *testing.T) {
+	counted := func() float64 {
+		t.Helper()
+		families, err := metrics.Registry.Gather()
+		if err != nil {
+			t.Fatalf("gather metrics: %v", err)
+		}
+		for _, family := range families {
+			if family.GetName() != "gateway_controller_publication_failures_total" {
+				continue
+			}
+			for _, series := range family.GetMetric() {
+				for _, label := range series.GetLabel() {
+					if label.GetName() == "stage" && label.GetValue() == "deployment" {
+						return series.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+		return 0
+	}
+
+	refuses := true
+	refusal := apierrors.NewServiceUnavailable("etcd is unavailable")
+	before := counted()
+	c := workloadClient(t, refusing(&refuses, &appsv1.Deployment{}, refusal), testGateway())
+	if _, err := reconcileGateway(t, c, &translation{}); !errors.Is(err, refusal) {
+		t.Fatalf("Reconcile() error = %v, want the refused write", err)
+	}
+	if got := counted() - before; got != 1 {
+		t.Errorf("counted %v failures for a refused write of the deployment, want 1", got)
+	}
+
+	before = counted()
+	c = workloadClient(t, interceptor.Funcs{}, testGateway(), controlledByProxy(&appsv1.Deployment{}, testWorkload))
+	mustReconcileGateway(t, c, &translation{})
+	requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonNoResources,
+		gatewayv1.ListenerReasonPending)
+	if got := counted() - before; got != 0 {
+		t.Errorf("counted %v failures for a name another owner holds, want none", got)
+	}
+
+	raced := false
+	c = workloadClient(t, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok && !raced {
+				raced = true
+				return apierrors.NewConflict(appsv1.Resource("deployments"), obj.GetName(), errors.New("modified"))
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}, testGateway())
+	before = counted()
+	if result, err := reconcileGateway(t, c, &translation{}); err != nil || result.RequeueAfter != conflictRetry {
+		t.Fatalf("Reconcile() = %+v, %v, want a retry after %s and no error", result, err, conflictRetry)
+	}
+	if got := counted() - before; got != 0 {
+		t.Errorf("counted %v failures for a write that lost a race, want none", got)
+	}
+}

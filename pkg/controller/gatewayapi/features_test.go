@@ -13,6 +13,9 @@ func TestSupportedFeaturesFitTheStatusField(t *testing.T) {
 	t.Parallel()
 
 	got := SupportedFeatures()
+	if len(got) == 0 {
+		t.Fatal("no supported features")
+	}
 	if len(got) > 64 {
 		t.Errorf("%d supported features, the status field holds 64", len(got))
 	}
@@ -30,5 +33,18 @@ func TestSupportedFeaturesFitTheStatusField(t *testing.T) {
 		if features.GetFeature(name).Name != name {
 			t.Errorf("supported feature %q is not one the gateway-api module defines", name)
 		}
+	}
+}
+
+func TestSupportedFeaturesReturnsACopy(t *testing.T) {
+	t.Parallel()
+
+	want := SupportedFeatures()
+
+	got := SupportedFeatures()
+	got[0] = "Changed"
+
+	if again := SupportedFeatures(); !slices.Equal(again, want) {
+		t.Errorf("supported features = %v after a caller changed its copy, want %v", again, want)
 	}
 }

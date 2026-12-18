@@ -1,0 +1,29 @@
+// Package compile turns the intermediate form of a Gateway into the
+// ProxySpec the shared renderer takes, plus the few things a ProxySpec
+// cannot say.
+package compile
+
+import (
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
+)
+
+// Options are the settings a Gateway's workload takes from outside the Gateway.
+type Options struct {
+	// Image is the Praxis image the Gateway runs.
+	Image string
+}
+
+// Output is what a Gateway's workload is published from.
+type Output struct {
+	// Spec is nil when the Gateway has no port to serve.
+	Spec *praxisv1alpha1.ProxySpec
+	// Listeners holds, by Praxis listener name, what Spec cannot express.
+	Listeners map[string]ListenerExtras
+}
+
+// ListenerExtras is what a Praxis listener needs beyond its entry in Spec.
+type ListenerExtras struct {
+	// ServicePort is the Gateway listener port. The listener in Spec carries
+	// the container port, which differs when the Gateway port is privileged.
+	ServicePort int32
+}

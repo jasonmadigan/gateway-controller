@@ -1,0 +1,208 @@
+package gatewayapi
+
+import (
+	"maps"
+	"regexp"
+	"strings"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/util/validation"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	praxisv1alpha1 "github.com/praxis-proxy/gateway-controller/api/praxis/v1alpha1"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/praxis"
+)
+
+var hashedName = regexp.MustCompile(`-[0-9a-f]{10}$`)
+
+func TestWorkloadName(t *testing.T) {
+	t.Parallel()
+
+	// a gateway name may be 253 characters, the longest the api allows
+	longest := strings.Repeat("a", validation.DNS1123SubdomainMaxLength)
+
+	tests := []struct {
+		name           string
+		gateway, class string
+		// want is the exact name, or the start of a hashed one
+		want   string
+		hashed bool
+	}{
+		{name: "gateway and class when that is a label", gateway: "edge", class: "praxis", want: "edge-praxis"},
+		{
+			name: "up to the longest label", gateway: strings.Repeat("g", 56), class: "praxis",
+			want: strings.Repeat("g", 56) + "-praxis",
+		},
+		{
+			name: "one past the longest label", gateway: strings.Repeat("g", 57), class: "praxis",
+			want: strings.Repeat("g", 52), hashed: true,
+		},
+		{name: "the longest gateway name", gateway: longest, class: "praxis", want: strings.Repeat("a", 52), hashed: true},
+		{name: "dots, which a label cannot hold", gateway: "edge.example.com", class: "praxis", want: "edge-example-com-praxis", hashed: true},
+		{name: "a leading digit, which a label cannot start with", gateway: "1edge", class: "praxis", want: "gw-1edge-praxis", hashed: true},
+		{name: "a shortened name does not end on a hyphen", gateway: strings.Repeat("g", 51) + ".edge", class: "praxis", want: strings.Repeat("g", 51), hashed: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := workloadName(tt.gateway, tt.class)
+			if problems := validation.IsDNS1035Label(got); len(problems) > 0 {
+				t.Fatalf("workloadName() = %q, not a service name: %v", got, problems)
+			}
+			if !tt.hashed {
+				if got != tt.want {
+					t.Errorf("workloadName() = %q, want %q", got, tt.want)
+				}
+				return
+			}
+			if !hashedName.MatchString(got) || strings.TrimSuffix(got, got[len(got)-11:]) != tt.want {
+				t.Errorf("workloadName() = %q, want %q and a hash", got, tt.want)
+			}
+			if again := workloadName(tt.gateway, tt.class); again != got {
+				t.Errorf("workloadName() = %q, then %q", got, again)
+			}
+		})
+	}
+}
+
+// names that shorten to the same text stay apart by their hash.
+func TestWorkloadNameKeepsShortenedNamesApart(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("g", 60)
+	pairs := [][2]string{
+		{"edge.a", "praxis"}, {"edge-a", "praxis"},
+		{long + "x", "praxis"}, {long + "y", "praxis"},
+		{"edge", "a.praxis"}, {"edge.a", "praxis"},
+	}
+	seen := map[string][2]string{}
+	for _, pair := range pairs {
+		name := workloadName(pair[0], pair[1])
+		if other, taken := seen[name]; taken && other != pair {
+			t.Errorf("%v and %v are both named %q", other, pair, name)
+		}
+		seen[name] = pair
+	}
+}
+
+func TestWorkloadLabels(t *testing.T) {
+	t.Parallel()
+
+	labels := workloadLabels(testWorkload)
+
+	// every proxy workload's selector names "praxis"
+	if labels[appNameLabel] != gatewayAppName || gatewayAppName == "praxis" {
+		t.Errorf("name label = %q, want one no proxy selects on", labels[appNameLabel])
+	}
+	if labels[appInstanceLabel] != testWorkload {
+		t.Errorf("instance label = %q, want the workload name", labels[appInstanceLabel])
+	}
+	if labels[managedByLabel] != managedByValue {
+		t.Errorf("managed-by label = %q, want %q", labels[managedByLabel], managedByValue)
+	}
+}
+
+func TestGatewayWorkload(t *testing.T) {
+	t.Parallel()
+
+	gateway := testGateway()
+	compiled := compiledListener(testImage)
+	before := compiled.Spec.DeepCopy()
+
+	workload := gatewayWorkload(gateway, compiled)
+
+	if workload.Owner != gateway || workload.Name != testWorkload || workload.Namespace != testNamespace {
+		t.Errorf("workload = %s/%s owned by %v, want %s owned by the gateway",
+			workload.Namespace, workload.Name, workload.Owner, testWorkloadKey)
+	}
+	if !equality.Semantic.DeepEqual(workload.Labels, workloadLabels(testWorkload)) {
+		t.Errorf("labels = %v, want %v", workload.Labels, workloadLabels(testWorkload))
+	}
+	if service := workload.Spec.Service; service == nil || service.Type == nil ||
+		*service.Type != praxisv1alpha1.ServiceTypeLoadBalancer {
+		t.Errorf("service = %+v, want a load balancer", service)
+	}
+	if want := map[string]string{gatewayv1.GatewayNameLabelKey: testGatewayKey.Name}; !maps.Equal(workload.ExtraLabels, want) {
+		t.Errorf("extra labels = %v, want %v", workload.ExtraLabels, want)
+	}
+	if !workload.DrainOnStop ||
+		!workload.RollOnlyForStartupSettings || !workload.KeepRolloutRestart {
+		t.Errorf("drain on stop = %v, roll only for startup settings = %v, "+
+			"keep rollout restart = %v, want all on",
+			workload.DrainOnStop, workload.RollOnlyForStartupSettings, workload.KeepRolloutRestart)
+	}
+	if problems := workload.Validate(); len(problems) > 0 {
+		t.Errorf("Validate() = %v", problems)
+	}
+	if !equality.Semantic.DeepEqual(compiled.Spec, before) {
+		t.Error("gatewayWorkload changed what compile returned")
+	}
+}
+
+// a gateway name may be longer than a label value, and then the label is left
+// off rather than published cut short
+func TestGatewayWorkloadLeavesOffANameNoLabelCanHold(t *testing.T) {
+	t.Parallel()
+
+	gateway := testGateway(func(gateway *gatewayv1.Gateway) {
+		gateway.Name = strings.Repeat("g", validation.LabelValueMaxLength+1)
+	})
+	workload := gatewayWorkload(gateway, compiledListener(testImage))
+
+	if len(workload.ExtraLabels) != 0 {
+		t.Errorf("extra labels = %v, want none", workload.ExtraLabels)
+	}
+	if problems := workload.Validate(); len(problems) > 0 {
+		t.Errorf("Validate() = %v", problems)
+	}
+}
+
+func TestSetExtras(t *testing.T) {
+	t.Parallel()
+
+	listening := func(port int32) *praxis.Workload {
+		return &praxis.Workload{Namespace: testNamespace, Spec: &praxisv1alpha1.ProxySpec{
+			Listeners: []praxisv1alpha1.Listener{{Name: "port-443", Port: port}},
+		}}
+	}
+
+	tests := []struct {
+		name      string
+		extras    compile.ListenerExtras
+		wantPorts map[string]int32
+	}{
+		{name: "a service port that is the container port", extras: compile.ListenerExtras{ServicePort: 8443}},
+		{name: "no service port", extras: compile.ListenerExtras{}},
+		{
+			name:      "a privileged port served from an unprivileged container port",
+			extras:    compile.ListenerExtras{ServicePort: 443},
+			wantPorts: map[string]int32{"port-443": 443},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			workload := listening(8443)
+			setExtras(workload, testGateway(), map[string]compile.ListenerExtras{"port-443": tt.extras})
+
+			if !maps.Equal(workload.ServicePorts, tt.wantPorts) {
+				t.Errorf("service ports = %v, want %v", workload.ServicePorts, tt.wantPorts)
+			}
+		})
+	}
+}
+
+func TestGatewayWorkloadNameFollowsTheClass(t *testing.T) {
+	t.Parallel()
+
+	gateway := testGateway(func(gateway *gatewayv1.Gateway) { gateway.Spec.GatewayClassName = "other" })
+	if got := gatewayWorkloadName(gateway); got != "edge-other" {
+		t.Errorf("gatewayWorkloadName() = %q, want edge-other", got)
+	}
+}

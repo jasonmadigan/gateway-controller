@@ -1,0 +1,248 @@
+package gatewayapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/attach"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/compile"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/gatewayapi/internal/ir"
+	"github.com/praxis-proxy/gateway-controller/pkg/controller/praxis"
+)
+
+// translator is the steps that turn what a reconcile gathers into what it
+// publishes and reports. tests set their own.
+type translator struct {
+	Attach  func(*attach.Input) (*attach.Output, error)
+	Compile func(*ir.Gateway, compile.Options) (*compile.Output, error)
+}
+
+type GatewayReconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+	// the praxis image the gateways run
+	ProxyImage string
+	translator
+
+	// the manager's cache, which holds the gateway api kinds, raw, and what
+	// the layer published
+	cache client.Reader
+	// reads straight from the apiserver the configmaps the publisher writes
+	live client.Reader
+}
+
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/status,verbs=patch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;delete
+
+func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	return requeueConflicts(r.reconcile(ctx, req))
+}
+
+func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	log.V(1).Info("reconciling gateway")
+
+	rawGateway := raw(gatewayKind)
+	if err := r.cache.Get(ctx, req.NamespacedName, rawGateway); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("get gateway: %w", err)
+		}
+		return ctrl.Result{}, r.release(ctx, req.NamespacedName)
+	}
+	gateway, err := decode[gatewayv1.Gateway](rawGateway)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	class, err := r.class(ctx, gateway)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	// nothing below may ever write to a gateway of another class
+	if class == nil {
+		return ctrl.Result{}, r.release(ctx, req.NamespacedName)
+	}
+	// a gateway on its way out is not published again, and what it published
+	// is the garbage collector's to remove as the deletion asks: an orphaning
+	// one keeps it.
+	if !gateway.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	// a class the controller does not accept is not served, as if the gateway
+	// had left it, but the gateway is still told why
+	refusal := ""
+	if _, why := classRefusal(class); why != "" {
+		refusal = fmt.Sprintf("GatewayClass %q is not accepted: %s", class.Name, why)
+	}
+	if refusal != "" {
+		original := gateway.DeepCopy()
+		setRefusedStatus(gateway, refusal)
+		return ctrl.Result{}, errors.Join(
+			r.release(ctx, req.NamespacedName),
+			r.patchGatewayStatus(ctx, original, gateway),
+		)
+	}
+
+	attached, err := r.Attach(&attach.Input{Gateway: gateway})
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("attach: %w", err)
+	}
+	outcome, err := r.program(ctx, gateway, attached)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	addresses, err := r.addresses(ctx, gateway)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if outcome.reason == "" {
+		if len(addresses) == 0 {
+			outcome.reason = gatewayv1.GatewayReasonAddressNotAssigned
+			outcome.message = "The Service has not been given a load balancer address yet"
+		} else if unmet := unmetAddresses(gateway.Spec.Addresses, addresses); len(unmet) > 0 {
+			outcome.reason = gatewayv1.GatewayReasonAddressNotUsable
+			outcome.message = fmt.Sprintf("spec.addresses asks for %s, which the Gateway was not given: "+
+				"the controller cannot ask its load balancer for an address", strings.Join(unmet, ", "))
+		}
+	}
+
+	original := gateway.DeepCopy()
+	setGatewayStatus(gateway, attached, outcome.condition(), addresses, outcome.unserved)
+	if err := errors.Join(r.patchGatewayStatus(ctx, original, gateway), outcome.err); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	retry := outcome.retry
+	return ctrl.Result{RequeueAfter: retry}, nil
+}
+
+// class returns the gateway's class when it names this controller; nil when
+// it names another or does not exist.
+func (r *GatewayReconciler) class(ctx context.Context, gateway *gatewayv1.Gateway) (*gatewayv1.GatewayClass, error) {
+	rawClass := raw(gatewayClassKind)
+	err := r.cache.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, rawClass)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get gatewayclass: %w", err)
+	}
+	class, err := decode[gatewayv1.GatewayClass](rawClass)
+	if err != nil || !managed(class) {
+		return nil, err
+	}
+	return class, nil
+}
+
+// release takes back what the controller wrote for a gateway that is gone or
+// of another class: the objects it
+// published. for any other gateway there is nothing to find.
+func (r *GatewayReconciler) release(ctx context.Context, gateway types.NamespacedName) error {
+	return r.unpublish(ctx, gateway, nil)
+}
+
+// publisher runs the workload publisher on the reconciler's client, with
+// configmaps read straight from the apiserver.
+func (r *GatewayReconciler) publisher() *praxis.WorkloadPublisher {
+	return &praxis.WorkloadPublisher{Client: r.Client, APIReader: r.live, Scheme: r.Scheme}
+}
+
+func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Attach == nil || r.Compile == nil {
+		return errors.New("the gateway controller needs every step of its translator")
+	}
+
+	ctx := context.Background()
+	if err := setupIndexes(ctx, mgr.GetFieldIndexer()); err != nil {
+		return err
+	}
+	r.cache, r.live = mgr.GetCache(), mgr.GetAPIReader()
+
+	return ctrl.NewControllerManagedBy(mgr).
+		For(raw(gatewayKind)).
+		Owns(&corev1.ConfigMap{}, builder.OnlyMetadata).
+		Owns(&appsv1.Deployment{}).
+		Owns(&corev1.Service{}).
+		Watches(raw(gatewayClassKind), handler.EnqueueRequestsFromMapFunc(r.gatewaysOfClass),
+			builder.WithPredicates(classChanges())).
+		Named("gateway").
+		Complete(r)
+}
+
+// classChanges passes a class of this controller when it appears, goes, or
+// starts or stops being accepted. what makes a class this controller's cannot
+// change.
+func classChanges() predicate.Predicate {
+	// a class of this controller, and why it is refused, empty when it is not
+	ours := func(obj client.Object) (string, bool) {
+		rawClass, isRaw := obj.(*unstructured.Unstructured)
+		if !isRaw {
+			return "", false
+		}
+		class, err := decode[gatewayv1.GatewayClass](rawClass)
+		if err != nil || !managed(class) {
+			return "", false
+		}
+		_, refusal := classRefusal(class)
+		return refusal, true
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			_, ok := ours(e.Object)
+			return ok
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			_, ok := ours(e.Object)
+			return ok
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before, ok := ours(e.ObjectOld)
+			after, stillOurs := ours(e.ObjectNew)
+			return ok && stillOurs && before != after
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+func (r *GatewayReconciler) gatewaysOfClass(ctx context.Context, obj client.Object) []reconcile.Request {
+	gateways := rawList(gatewayKind)
+	if err := r.cache.List(ctx, gateways, client.MatchingFields{indexGatewayClass: obj.GetName()}); err != nil {
+		logf.FromContext(ctx).Error(err, "list gateways of class", "name", obj.GetName())
+		return nil
+	}
+	names := make([]types.NamespacedName, 0, len(gateways.Items))
+	for i := range gateways.Items {
+		names = append(names, client.ObjectKeyFromObject(&gateways.Items[i]))
+	}
+	return requestsFor(names)
+}
+
+// requestsFor returns one request for each gateway named.
+func requestsFor(gateways []types.NamespacedName) []reconcile.Request {
+	out := make([]reconcile.Request, 0, len(gateways))
+	for _, gateway := range sorted(gateways, compareNames) {
+		out = append(out, reconcile.Request{NamespacedName: gateway})
+	}
+	return out
+}

@@ -58,15 +58,20 @@ func findRepoRoot() (string, error) {
 func CRDDirectoryPaths(tb testing.TB) []string {
 	tb.Helper()
 
+	project, gatewayAPI := crdDirectories(tb)
+	return []string{project, gatewayAPI}
+}
+
+// crdDirectories locates the project's generated CRDs and the Gateway API CRDs.
+func crdDirectories(tb testing.TB) (project, gatewayAPI string) {
+	tb.Helper()
+
 	repoRoot, err := findRepoRoot()
 	if err != nil {
 		tb.Fatalf("locate repository root: %v", err)
 	}
 
-	return []string{
-		filepath.Join(repoRoot, "config", "crd", "bases"),
-		gatewayAPICRDDirectory(tb, repoRoot),
-	}
+	return filepath.Join(repoRoot, "config", "crd", "bases"), gatewayAPICRDDirectory(tb, repoRoot)
 }
 
 // gatewayAPICRDDirectory locates the standard channel crds inside the
@@ -153,8 +158,25 @@ func NewScheme(tb testing.TB) *k8sruntime.Scheme {
 func StartEnvtest(tb testing.TB) (client.Client, *rest.Config) {
 	tb.Helper()
 
+	return startEnvtest(tb, CRDDirectoryPaths(tb))
+}
+
+// StartEnvtestWithoutGatewayAPI is StartEnvtest for a control plane that does
+// not serve Gateway API until the test installs the CRDs in the directory it
+// returns.
+func StartEnvtestWithoutGatewayAPI(tb testing.TB) (client.Client, *rest.Config, string) {
+	tb.Helper()
+
+	project, gatewayAPI := crdDirectories(tb)
+	c, cfg := startEnvtest(tb, []string{project})
+	return c, cfg, gatewayAPI
+}
+
+func startEnvtest(tb testing.TB, crdPaths []string) (client.Client, *rest.Config) {
+	tb.Helper()
+
 	env := &envtest.Environment{
-		CRDDirectoryPaths:     CRDDirectoryPaths(tb),
+		CRDDirectoryPaths:     crdPaths,
 		ErrorIfCRDPathMissing: true,
 	}
 

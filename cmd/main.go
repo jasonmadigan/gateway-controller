@@ -46,8 +46,9 @@ func main() {
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager, ensuring only one active controller manager.")
 	flag.BoolVar(&enableGatewayAPI, "enable-gateway-api", false,
-		"Run the Gateway API controllers. They start only if the cluster serves the Gateway API CRDs "+
-			"and the gatewayapi ClusterRole, which the default install leaves out, is bound to the manager.")
+		"Run the Gateway API controllers. They start once the cluster serves the Gateway API CRDs "+
+			"and the gatewayapi ClusterRole, which the default install leaves out, is bound to the manager. "+
+			"Until then the manager runs without them and checks again every 30 seconds.")
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -124,36 +125,23 @@ func gatewayAPIOptions(praxisImage string) gatewayapi.Options {
 	return gatewayapi.Options{ProxyImage: praxisImage}
 }
 
-// addGatewayAPI registers the gateway api layer, unless the cluster cannot run
-// it. a controller whose watch is not served or not permitted stops the whole
-// manager, core controllers included, so the layer stays off and says why.
+// addGatewayAPI registers the gateway api layer if the cluster can run it, and
+// otherwise has the manager add it once it can. a controller whose watch is
+// not served or not permitted stops the whole manager, core controllers
+// included, so until then the layer stays off and says why.
 func addGatewayAPI(ctx context.Context, mgr ctrl.Manager, opts gatewayapi.Options) error {
-	log := ctrl.Log.WithName("setup")
-
 	dc, err := discovery.NewDiscoveryClientForConfigAndClient(mgr.GetConfig(), mgr.GetHTTPClient())
 	if err != nil {
 		return fmt.Errorf("create discovery client: %w", err)
 	}
 
-	unserved, err := gatewayapi.UnservedResources(ctx, dc)
+	waiter := gatewayapi.NewWaiter(mgr, opts, dc)
+	ready, err := waiter.Check(ctx)
 	if err != nil {
 		return err
 	}
-	if len(unserved) > 0 {
-		log.Info("gateway api controllers not started: the cluster does not serve the resources they need; "+
-			"install the gateway api crds and restart the manager", "unserved", unserved)
-		return nil
+	if ready {
+		return gatewayapi.AddToManager(mgr, opts)
 	}
-
-	denied, err := gatewayapi.DeniedWatches(ctx, mgr.GetClient())
-	if err != nil {
-		return err
-	}
-	if len(denied) > 0 {
-		log.Info("gateway api controllers not started: the manager is not allowed to watch the resources "+
-			"they need; bind the gatewayapi clusterrole and restart the manager", "denied", denied)
-		return nil
-	}
-
-	return gatewayapi.AddToManager(mgr, opts)
+	return mgr.Add(waiter)
 }

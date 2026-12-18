@@ -218,8 +218,9 @@ kubectl apply -k config/gateway-api
 ```
 
 If the cluster does not serve those CRDs when the manager starts, or the
-manager is not allowed to watch them, it logs that the Gateway API controllers
-were not started and runs the others. Restart it once that is put right.
+manager is not allowed to watch them, it logs what is missing and runs the
+others. It checks again every 30 seconds and starts the Gateway API
+controllers once that is put right, without a restart.
 
 ## Development
 

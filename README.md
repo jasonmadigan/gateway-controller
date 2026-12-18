@@ -138,9 +138,13 @@ token, and what others add to it, annotations and image pull secrets for
 example, is kept. HTTPRoutes attach to its listeners and get a parent status
 entry for it; a rule Praxis cannot serve is left out and reported there.
 A listener certificate from another namespace is served from a copy, as
-described below. The Gateway is `Programmed` once its Deployment is ready,
-every ready pod serves its current config and its Service has a load balancer
-address, which becomes the Gateway's. Route status waits for the pods too, for
+described below. The Gateway is `Programmed` once its Deployment has rolled
+out and has a ready pod, every ready pod serves its current config and its
+Service has a load balancer address, which becomes the Gateway's. A Gateway
+starts with one pod, and the manager sets the replica count only when it
+creates the Deployment, so `kubectl scale` and a HorizontalPodAutoscaler
+hold. A scale leaves the Gateway `Programmed` as long as a pod is ready;
+scaled to zero, it is not. Route status waits for the pods too, for
 up to 30 seconds. The manager asks each pod which config it serves on port
 19902, or the first free port above it when a listener takes it, so it has to
 be able to reach the pods. A stopping pod goes on accepting connections for 5

@@ -294,16 +294,16 @@ func TestRevisionWaitsTakeNothingAsServedAfterAFailedPass(t *testing.T) {
 	var waits revisionWaits
 	start := time.Unix(1700000000, 0)
 	lagging := []string{"edge-praxis-5d4f-x2k9q"}
-	if gate := waits.observe(testGatewayKey, "r1", 1, nil, start); gate.holdRoutes {
+	if gate := waits.observe(testGatewayKey, "r1", 1, 1, nil, start); gate.holdRoutes {
 		t.Fatalf("gate = %+v with every pod serving r1", gate)
 	}
-	if gate := waits.observe(testGatewayKey, "r1", 1, lagging, start); gate.holdRoutes {
+	if gate := waits.observe(testGatewayKey, "r1", 1, 1, lagging, start); gate.holdRoutes {
 		t.Fatalf("gate = %+v for a revision seen served, want nothing held", gate)
 	}
 	if gate := waits.standing(testGatewayKey, start); gate.holdRoutes {
 		t.Errorf("gate = %+v on a failed pass with no wait in progress, want nothing held", gate)
 	}
-	if gate := waits.observe(testGatewayKey, "r1", 1, lagging, start); !gate.holdRoutes {
+	if gate := waits.observe(testGatewayKey, "r1", 1, 1, lagging, start); !gate.holdRoutes {
 		t.Errorf("gate = %+v after a failed pass, want the pods looked at again", gate)
 	}
 }

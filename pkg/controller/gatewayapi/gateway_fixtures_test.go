@@ -638,6 +638,18 @@ func markReady(t *testing.T, c client.Client) {
 	}
 }
 
+// scale sets the replica count of the published deployment, as kubectl scale
+// and a horizontalpodautoscaler do.
+func scale(t *testing.T, c client.Client, replicas int32) {
+	t.Helper()
+
+	deploy := stored(t, c, &appsv1.Deployment{}, testWorkloadKey)
+	deploy.Spec.Replicas = &replicas
+	if err := c.Update(t.Context(), deploy); err != nil {
+		t.Fatalf("scale the deployment: %v", err)
+	}
+}
+
 // testAddress is what the load balancer gives the published service.
 const testAddress = "192.0.2.10"
 

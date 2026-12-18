@@ -96,11 +96,13 @@ type revisionWait struct {
 }
 
 // observe takes what the ready pods serve against the revision published,
-// empty when nothing was, and says what the gateway's status does about it.
-// a revision the pods were already seen to serve changes nothing they serve,
-// so it holds nothing back.
-func (w *revisionWaits) observe(gateway types.NamespacedName, revision string, ready int, lagging []string,
-	now time.Time,
+// empty when nothing was, with the replicas the deployment asks for, and says
+// what the gateway's status does about it. a revision all of them were seen
+// to serve changes nothing they serve, so it holds nothing back, and nor does
+// a deployment that asks for none: scaling it up is a change to it, which
+// brings the next pass.
+func (w *revisionWaits) observe(gateway types.NamespacedName, revision string, desired int32, ready int,
+	lagging []string, now time.Time,
 ) servedGate {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -109,11 +111,15 @@ func (w *revisionWaits) observe(gateway types.NamespacedName, revision string, r
 	}
 
 	switch {
-	case revision == "", w.served[gateway] == revision:
+	case revision == "", desired == 0, w.served[gateway] == revision:
 		delete(w.waiting, gateway)
 		return servedGate{}
 	case ready > 0 && len(lagging) == 0:
-		w.served[gateway] = revision
+		// remembered only once every replica serves it: one not ready yet can
+		// come up serving another
+		if ready >= int(desired) {
+			w.served[gateway] = revision
+		}
 		delete(w.waiting, gateway)
 		return servedGate{}
 	}

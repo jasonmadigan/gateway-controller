@@ -160,7 +160,7 @@ func (r *GatewayReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if outcome.err != nil {
 		gate = r.waits.standing(req.NamespacedName, r.clock())
 	} else {
-		gate = r.waits.observe(req.NamespacedName, outcome.revision, outcome.ready, outcome.lagging, r.clock())
+		gate = r.waits.observe(req.NamespacedName, outcome.revision, outcome.desired, outcome.ready, outcome.lagging, r.clock())
 	}
 	switch {
 	case gate.pending == "":

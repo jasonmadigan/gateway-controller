@@ -828,7 +828,11 @@ func (r *WorkloadPublisher) reconcileDeployment(ctx context.Context, proxy *Work
 		if proxy.Spec.Replicas != nil {
 			replicas = *proxy.Spec.Replicas
 		}
-		desired.Spec.Replicas = &replicas
+		// with LeaveReplicas only a Deployment without a count, one being
+		// created, takes the spec's: a stored count is its scaler's
+		if !proxy.LeaveReplicas || desired.Spec.Replicas == nil {
+			desired.Spec.Replicas = &replicas
+		}
 		desired.Spec.Selector = &metav1.LabelSelector{
 			MatchLabels: proxy.podLabels(),
 		}

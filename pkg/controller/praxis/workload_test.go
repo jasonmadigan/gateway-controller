@@ -1637,6 +1637,159 @@ func TestReconcileProxy_DropsARolloutRestart(t *testing.T) {
 	}
 }
 
+// TestWorkload_LeaveReplicas sets the replica count only when it creates the Deployment, and keeps the count kubectl scale or a
+// HorizontalPodAutoscaler sets after that through every later publish, one that rewrites the pod template included.
+func TestWorkload_LeaveReplicas(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		spec    *int32
+		created int32
+	}{
+		{name: "none in the spec", created: 1},
+		{name: "two in the spec", spec: new(int32(2)), created: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			scheme := proxyTestScheme(t)
+			workload, owner := nonProxyWorkload()
+			workload.LeaveReplicas = true
+			workload.Spec.Replicas = tc.spec
+			cl := proxyTestClientBuilder(scheme).WithObjects(owner).Build()
+			publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+			publishWorkload(t, publisher, workload)
+			deploy := publishedDeployment(t, cl, workload)
+			if got := *deploy.Spec.Replicas; got != tc.created {
+				t.Fatalf("replicas on create = %d, want %d", got, tc.created)
+			}
+
+			// what kubectl scale writes
+			deploy.Spec.Replicas = new(int32(3))
+			if err := cl.Update(ctx, deploy); err != nil {
+				t.Fatalf("scale the deployment: %v", err)
+			}
+			publishWorkload(t, publisher, workload)
+			if got := *publishedDeployment(t, cl, workload).Spec.Replicas; got != 3 {
+				t.Errorf("replicas after a publish = %d, want the 3 scaled to", got)
+			}
+			workload.Spec.Image = "ghcr.io/praxis-proxy/praxis:next"
+			publishWorkload(t, publisher, workload)
+			deploy = publishedDeployment(t, cl, workload)
+			if got := *deploy.Spec.Replicas; got != 3 || deploy.Spec.Template.Spec.Containers[0].Image != workload.Spec.Image {
+				t.Errorf("replicas = %d, image = %s after a new pod template, want 3 and %s", got,
+					deploy.Spec.Template.Spec.Containers[0].Image, workload.Spec.Image)
+			}
+		})
+	}
+}
+
+// TestReconcileProxy_PutsItsReplicaCountBack holds a Proxy's Deployment to the spec's replica count, whoever scaled it since.
+func TestReconcileProxy_PutsItsReplicaCountBack(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	scheme := proxyTestScheme(t)
+	proxy := guardTestProxy()
+	proxy.Spec.Replicas = new(int32(2))
+	cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&praxisv1alpha1.Proxy{}).WithObjects(proxy).Build()
+	r := &ProxyReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	key := client.ObjectKeyFromObject(proxy)
+	reconcile := func() *appsv1.Deployment {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("reconcile proxy: %v", err)
+		}
+		deploy := &appsv1.Deployment{}
+		if err := cl.Get(ctx, key, deploy); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		return deploy
+	}
+
+	deploy := reconcile()
+	deploy.Spec.Replicas = new(int32(5))
+	if err := cl.Update(ctx, deploy); err != nil {
+		t.Fatalf("scale the deployment: %v", err)
+	}
+	if got := *reconcile().Spec.Replicas; got != 2 {
+		t.Errorf("replicas = %d, want the spec's 2 back", got)
+	}
+}
+
+// TestWorkload_ReadinessFollowsTheDeploymentsReplicas is ready, with LeaveReplicas, once every pod the Deployment has runs the
+// current startup settings and one of them is ready, however many it asks for, and never with none: a scale changes how many
+// pods serve, not what they serve. Without it every replica the spec asks for has to be ready. Neither takes a ready pod of the
+// settings before for one of the current ones.
+func TestWorkload_ReadinessFollowsTheDeploymentsReplicas(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                 string
+		leave                bool
+		scaled               int32 // what the Deployment asks for
+		pods, updated, ready int32 // the pods it has, those of the current template, and those ready
+		want                 WorkloadReadiness
+	}{
+		{name: "several, all ready", leave: true, scaled: 3, pods: 3, updated: 3, ready: 3, want: WorkloadReadiness{
+			DeploymentFound: true, DesiredReplicas: 3, UpdatedReplicas: 3, ReadyReplicas: 3, Ready: true,
+		}},
+		{name: "scaling up, one ready", leave: true, scaled: 3, pods: 3, updated: 3, ready: 1, want: WorkloadReadiness{
+			DeploymentFound: true, DesiredReplicas: 3, UpdatedReplicas: 3, ReadyReplicas: 1, Ready: true,
+		}},
+		{name: "several, none ready", leave: true, scaled: 3, pods: 3, updated: 3, want: WorkloadReadiness{
+			DeploymentFound: true, DesiredReplicas: 3, UpdatedReplicas: 3,
+		}},
+		// the ready pod is the one of the settings before, which the new one has yet to replace
+		{name: "rolling out", leave: true, scaled: 1, pods: 2, updated: 1, ready: 1, want: WorkloadReadiness{
+			DeploymentFound: true, DesiredReplicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1,
+		}},
+		{name: "scaled to zero", leave: true, want: WorkloadReadiness{DeploymentFound: true}},
+		{name: "scaling down to zero", leave: true, pods: 2, updated: 2, ready: 2, want: WorkloadReadiness{
+			DeploymentFound: true, UpdatedReplicas: 2, ReadyReplicas: 2,
+		}},
+		{name: "scaled without the option", scaled: 3, pods: 3, updated: 3, ready: 3, want: WorkloadReadiness{
+			DeploymentFound: true, DesiredReplicas: 1, UpdatedReplicas: 3, ReadyReplicas: 3,
+		}},
+		{name: "the spec's count, ready", scaled: 1, pods: 1, updated: 1, ready: 1, want: WorkloadReadiness{
+			DeploymentFound: true, DesiredReplicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, Ready: true,
+		}},
+		{name: "the spec's count, rolling out", scaled: 1, pods: 2, updated: 1, ready: 1, want: WorkloadReadiness{
+			DeploymentFound: true, DesiredReplicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			scheme := proxyTestScheme(t)
+			workload, owner := nonProxyWorkload()
+			workload.LeaveReplicas = tc.leave
+			cl := proxyTestClientBuilder(scheme).WithStatusSubresource(&appsv1.Deployment{}).WithObjects(owner).Build()
+			publisher := &WorkloadPublisher{Client: cl, APIReader: cl, Scheme: scheme}
+			rendered := publishWorkload(t, publisher, workload)
+
+			deploy := publishedDeployment(t, cl, workload)
+			deploy.Spec.Replicas = new(tc.scaled)
+			if err := cl.Update(ctx, deploy); err != nil {
+				t.Fatalf("scale the deployment: %v", err)
+			}
+			deploy.Status = appsv1.DeploymentStatus{
+				ObservedGeneration: deploy.Generation, Replicas: tc.pods, UpdatedReplicas: tc.updated,
+				ReadyReplicas: tc.ready, AvailableReplicas: tc.ready, UnavailableReplicas: max(0, tc.scaled-tc.ready),
+			}
+			if err := cl.Status().Update(ctx, deploy); err != nil {
+				t.Fatalf("roll the deployment out: %v", err)
+			}
+			want := tc.want
+			want.Replicas = tc.pods
+			if got, err := publisher.Readiness(ctx, workload, rendered); err != nil || got != want {
+				t.Errorf("readiness = %+v, %v, want %+v", got, err, want)
+			}
+		})
+	}
+}
+
 // TestWorkload_RenewedCertificatesRollThePods holds readiness back from pods that hold a renewed certificate's old content, and rolls them.
 func TestWorkload_RenewedCertificatesRollThePods(t *testing.T) {
 	t.Parallel()

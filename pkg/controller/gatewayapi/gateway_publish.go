@@ -55,9 +55,11 @@ type programming struct {
 	message string
 	// unserved says why each listener that is not served is not
 	unserved map[gatewayv1.SectionName]string
-	// revision is the config revision published, empty when none was; ready
-	// counts the ready pods, and lagging names those that do not serve it yet
+	// revision is the config revision published, empty when none was; desired
+	// counts the replicas the deployment asks for, ready the ready pods, and
+	// lagging names those that do not serve it yet
 	revision string
+	desired  int32
 	ready    int
 	lagging  []string
 	// retry is set when nothing watched will tell that the cause has gone
@@ -243,7 +245,7 @@ func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gate
 		return programming{}, fmt.Errorf("read the config revisions the pods serve: %w", err)
 	}
 
-	outcome := programming{revision: rendered.Revision(), ready: ready, lagging: lagging}
+	outcome := programming{revision: rendered.Revision(), desired: readiness.DesiredReplicas, ready: ready, lagging: lagging}
 	if published.PrunePending {
 		outcome.retry = prunePoll
 	}
@@ -252,7 +254,17 @@ func (r *GatewayReconciler) publish(ctx context.Context, gateway *gatewayv1.Gate
 	if readiness.RolloutFailure != "" {
 		stalled = ". " + readiness.RolloutFailure
 	}
-	if !readiness.Ready {
+	switch {
+	case readiness.Ready:
+	case readiness.DeploymentFound && readiness.DesiredReplicas == 0:
+		outcome.reason = gatewayv1.GatewayReasonPending
+		outcome.message = "The proxy's Deployment is scaled to zero, so no pod serves the Gateway"
+	case readiness.UpdatedReplicas < readiness.Replicas:
+		// a ready pod may be one the rollout has yet to replace
+		outcome.reason = gatewayv1.GatewayReasonPending
+		outcome.message = fmt.Sprintf("Waiting for the proxy to roll out: %d of %d pods run the current settings",
+			readiness.UpdatedReplicas, readiness.Replicas) + stalled
+	default:
 		outcome.reason = gatewayv1.GatewayReasonPending
 		outcome.message = fmt.Sprintf("Waiting for the proxy: %d of %d replicas ready",
 			readiness.ReadyReplicas, readiness.DesiredReplicas) + stalled

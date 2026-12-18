@@ -140,10 +140,11 @@ func TestGatewayWorkload(t *testing.T) {
 			workload.PublishServiceAccount, workload.Spec.ServiceAccountName)
 	}
 	if !workload.PromptConfigDelivery || !workload.ServeConfigRevision || !workload.DrainOnStop ||
-		!workload.RollOnlyForStartupSettings || !workload.KeepRolloutRestart {
+		!workload.RollOnlyForStartupSettings || !workload.KeepRolloutRestart || !workload.LeaveReplicas {
 		t.Errorf("prompt config delivery = %v, serve config revision = %v, drain on stop = %v, roll only for startup settings = %v, "+
-			"keep rollout restart = %v, want all on", workload.PromptConfigDelivery, workload.ServeConfigRevision,
-			workload.DrainOnStop, workload.RollOnlyForStartupSettings, workload.KeepRolloutRestart)
+			"keep rollout restart = %v, leave replicas = %v, want all on", workload.PromptConfigDelivery,
+			workload.ServeConfigRevision, workload.DrainOnStop, workload.RollOnlyForStartupSettings,
+			workload.KeepRolloutRestart, workload.LeaveReplicas)
 	}
 	if problems := workload.Validate(); len(problems) > 0 {
 		t.Errorf("Validate() = %v", problems)

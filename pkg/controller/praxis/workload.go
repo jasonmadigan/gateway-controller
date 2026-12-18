@@ -62,6 +62,10 @@ type Workload struct {
 	// PublishServiceAccount publishes the ServiceAccount the spec names, controlled by the owner and mounting no API token, in
 	// place of requiring one that exists. An account of that name the owner does not control is never adopted.
 	PublishServiceAccount bool
+	// LeaveReplicas sets the Deployment's replica count only when the publisher creates it, to the spec's or 1, and leaves it to
+	// whoever scales the Deployment after, kubectl scale or a HorizontalPodAutoscaler; readiness then needs one ready pod of the
+	// current startup settings, not every replica. Off, every publish sets the spec's count, as for a Proxy.
+	LeaveReplicas bool
 }
 
 // ListenerCertificate is one certificate a listener serves, from a same-namespace kubernetes.io/tls Secret.
@@ -474,10 +478,13 @@ func (r *RenderedWorkload) Revision() string {
 // WorkloadReadiness is what the published Deployment reports.
 type WorkloadReadiness struct {
 	DeploymentFound bool
-	DesiredReplicas int32
-	UpdatedReplicas int32
+	DesiredReplicas int32 // the spec's count, or with LeaveReplicas the one the Deployment asks for
+	Replicas        int32 // the pods the Deployment has
+	UpdatedReplicas int32 // those of them that run the current pod template
 	ReadyReplicas   int32
-	Ready           bool // every desired replica runs the current startup settings and is ready
+	// Ready says every pod the Deployment has runs the current startup settings and every desired replica is ready; with
+	// LeaveReplicas, that at least one is, as a scale changes how many pods serve and not what they serve.
+	Ready bool
 	// RolloutFailure is what a status message says stopped the rollout; empty while nothing has
 	RolloutFailure string
 }
@@ -708,9 +715,22 @@ func (r *WorkloadPublisher) readiness(ctx context.Context, workload *Workload, s
 	if workload.Spec.Replicas != nil {
 		desired = *workload.Spec.Replicas
 	}
+	if workload.LeaveReplicas && deploy.Spec.Replicas != nil {
+		desired = *deploy.Spec.Replicas
+	}
 	startupRevision, err := startup()
 	if err != nil {
 		return WorkloadReadiness{}, err
+	}
+	// until every pod the Deployment has is of the current template, a ready one may be of the settings before
+	rolledOut := deploy.Spec.Template.Annotations[startupRevisionAnnotation] == startupRevision &&
+		deploy.Status.ObservedGeneration >= deploy.Generation &&
+		deploy.Status.UpdatedReplicas == deploy.Status.Replicas &&
+		hasDesiredTokenProjections(&deploy, workload.Spec)
+	ready := rolledOut && deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == desired &&
+		deploy.Status.Replicas == desired && deploy.Status.ReadyReplicas == desired && deploy.Status.UnavailableReplicas == 0
+	if workload.LeaveReplicas {
+		ready = rolledOut && desired > 0 && deploy.Status.ReadyReplicas > 0
 	}
 	failure := ""
 	if rolloutStalled(&deploy) {
@@ -719,16 +739,11 @@ func (r *WorkloadPublisher) readiness(ctx context.Context, workload *Workload, s
 	return WorkloadReadiness{
 		DeploymentFound: true,
 		DesiredReplicas: desired,
+		Replicas:        deploy.Status.Replicas,
 		UpdatedReplicas: deploy.Status.UpdatedReplicas,
 		ReadyReplicas:   deploy.Status.ReadyReplicas,
 		RolloutFailure:  failure,
-		Ready: deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == desired &&
-			deploy.Spec.Template.Annotations[startupRevisionAnnotation] == startupRevision &&
-			deploy.Status.ObservedGeneration >= deploy.Generation &&
-			deploy.Status.UpdatedReplicas == desired &&
-			deploy.Status.ReadyReplicas == desired &&
-			deploy.Status.UnavailableReplicas == 0 &&
-			hasDesiredTokenProjections(&deploy, workload.Spec),
+		Ready:           ready,
 	}, nil
 }
 

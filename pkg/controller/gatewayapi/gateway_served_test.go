@@ -22,7 +22,7 @@ func TestRevisionWaits(t *testing.T) {
 		t.Parallel()
 
 		var waits revisionWaits
-		if gate := waits.observe(testGatewayKey, "", 0, nil, start); gate != (servedGate{}) {
+		if gate := waits.observe(testGatewayKey, "", 1, 0, nil, start); gate != (servedGate{}) {
 			t.Errorf("observe() = %+v, want nothing", gate)
 		}
 	})
@@ -34,7 +34,7 @@ func TestRevisionWaits(t *testing.T) {
 		const looks = 6
 		retries := make([]time.Duration, 0, looks)
 		for look := range looks {
-			gate := waits.observe(testGatewayKey, "r1", 1, lagging, start.Add(time.Duration(look)*time.Second))
+			gate := waits.observe(testGatewayKey, "r1", 1, 1, lagging, start.Add(time.Duration(look)*time.Second))
 			if !gate.holdRoutes || !strings.Contains(gate.pending, "revision r1") ||
 				!strings.Contains(gate.pending, lagging[0]) {
 				t.Fatalf("look %d: observe() = %+v, want routes held and the revision and pod named", look, gate)
@@ -49,10 +49,10 @@ func TestRevisionWaits(t *testing.T) {
 		}
 
 		// served, it holds nothing, and holds nothing again for it
-		if gate := waits.observe(testGatewayKey, "r1", 1, nil, start.Add(7*time.Second)); gate != (servedGate{}) {
+		if gate := waits.observe(testGatewayKey, "r1", 1, 1, nil, start.Add(7*time.Second)); gate != (servedGate{}) {
 			t.Errorf("observe() once served = %+v, want nothing", gate)
 		}
-		if gate := waits.observe(testGatewayKey, "r1", 1, lagging, start.Add(8*time.Second)); gate != (servedGate{}) {
+		if gate := waits.observe(testGatewayKey, "r1", 1, 1, lagging, start.Add(8*time.Second)); gate != (servedGate{}) {
 			t.Errorf("observe() of a revision served before = %+v, want nothing: the config did not change", gate)
 		}
 	})
@@ -61,8 +61,8 @@ func TestRevisionWaits(t *testing.T) {
 		t.Parallel()
 
 		var waits revisionWaits
-		waits.observe(testGatewayKey, "r1", 1, lagging, start)
-		gate := waits.observe(testGatewayKey, "r1", 1, lagging, start.Add(servedBound))
+		waits.observe(testGatewayKey, "r1", 1, 1, lagging, start)
+		gate := waits.observe(testGatewayKey, "r1", 1, 1, lagging, start.Add(servedBound))
 		if gate.holdRoutes || gate.retry != servedPoll ||
 			!strings.Contains(gate.pending, "revision r1") || !strings.Contains(gate.pending, lagging[0]) {
 			t.Errorf("observe() at the bound = %+v, want routes written, the pod named and a look every %s", gate, servedPoll)
@@ -73,8 +73,8 @@ func TestRevisionWaits(t *testing.T) {
 		t.Parallel()
 
 		var waits revisionWaits
-		waits.observe(testGatewayKey, "r1", 1, lagging, start)
-		gate := waits.observe(testGatewayKey, "r2", 1, lagging, start.Add(servedBound))
+		waits.observe(testGatewayKey, "r1", 1, 1, lagging, start)
+		gate := waits.observe(testGatewayKey, "r2", 1, 1, lagging, start.Add(servedBound))
 		if !gate.holdRoutes || gate.retry != firstServedPoll {
 			t.Errorf("observe() of a newer revision = %+v, want a fresh wait", gate)
 		}
@@ -84,9 +84,34 @@ func TestRevisionWaits(t *testing.T) {
 		t.Parallel()
 
 		var waits revisionWaits
-		gate := waits.observe(testGatewayKey, "r1", 0, nil, start)
+		gate := waits.observe(testGatewayKey, "r1", 1, 0, nil, start)
 		if !gate.holdRoutes || !strings.Contains(gate.pending, "any ready pod") {
 			t.Errorf("observe() without a ready pod = %+v, want routes held", gate)
+		}
+	})
+
+	t.Run("a deployment that asks for no pod holds nothing, and serves nothing", func(t *testing.T) {
+		t.Parallel()
+
+		var waits revisionWaits
+		if gate := waits.observe(testGatewayKey, "r1", 0, 0, nil, start); gate != (servedGate{}) {
+			t.Errorf("observe() with no replica asked for = %+v, want nothing", gate)
+		}
+		if gate := waits.observe(testGatewayKey, "r1", 1, 1, lagging, start); !gate.holdRoutes {
+			t.Errorf("observe() once scaled up = %+v, want the revision awaited", gate)
+		}
+	})
+
+	t.Run("what fewer pods than the deployment asks for serve holds nothing, but is looked at again", func(t *testing.T) {
+		t.Parallel()
+
+		var waits revisionWaits
+		if gate := waits.observe(testGatewayKey, "r1", 3, 2, nil, start); gate != (servedGate{}) {
+			t.Errorf("observe() with two of three ready = %+v, want nothing held", gate)
+		}
+		gate := waits.observe(testGatewayKey, "r1", 3, 3, lagging, start)
+		if !gate.holdRoutes || !strings.Contains(gate.pending, lagging[0]) {
+			t.Errorf("observe() once a third is ready on another revision = %+v, want it awaited", gate)
 		}
 	})
 
@@ -94,9 +119,9 @@ func TestRevisionWaits(t *testing.T) {
 		t.Parallel()
 
 		var waits revisionWaits
-		waits.observe(testGatewayKey, "r1", 1, nil, start)
+		waits.observe(testGatewayKey, "r1", 1, 1, nil, start)
 		waits.forget(testGatewayKey)
-		if gate := waits.observe(testGatewayKey, "r1", 1, lagging, start); !gate.holdRoutes {
+		if gate := waits.observe(testGatewayKey, "r1", 1, 1, lagging, start); !gate.holdRoutes {
 			t.Errorf("observe() after forget = %+v, want the revision awaited again", gate)
 		}
 	})

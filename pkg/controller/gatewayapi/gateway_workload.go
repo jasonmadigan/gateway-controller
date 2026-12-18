@@ -104,7 +104,8 @@ func gatewayWorkload(gateway *gatewayv1.Gateway, compiled *compile.Output) (*pra
 // delivery, the config revision each pod serves, which status waits for, pods
 // that go on accepting while they stop, so a rollout refuses no connection,
 // pods that roll only for what praxis cannot reload, a kubectl rollout restart
-// kept, and a serviceaccount of the workload's name, so the pods of no two
+// kept, a replica count left to whoever scales the deployment after its
+// creation, and a serviceaccount of the workload's name, so the pods of no two
 // gateways share an identity.
 // it returns what the workload cannot carry: a certificate from another
 // namespace, which has no way into the pod yet.
@@ -114,6 +115,7 @@ func setExtras(workload *praxis.Workload, gateway *gatewayv1.Gateway, extras map
 	workload.DrainOnStop = true
 	workload.RollOnlyForStartupSettings = true
 	workload.KeepRolloutRestart = true
+	workload.LeaveReplicas = true
 	workload.PublishServiceAccount = true
 	workload.Spec.ServiceAccountName = workload.Name
 	infrastructure := gateway.Spec.Infrastructure

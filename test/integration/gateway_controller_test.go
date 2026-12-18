@@ -16,6 +16,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -715,6 +716,41 @@ var _ = Describe("Gateway Controller", func() {
 			get(ctx, gom, service, name)
 			gom.Expect(service.Labels).To(HaveKeyWithValue("example.com/added-by", "someone-else"))
 		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())
+	})
+
+	It("leaves a Gateway's replica count to whoever scales its Deployment", func(ctx context.Context) {
+		gateway := createGateway(ctx, gatewayName, className)
+		expectPublishedBy(ctx, gateway)
+		name := gatewayName + "-" + className
+		deploy := &appsv1.Deployment{}
+		get(ctx, Default, deploy, name)
+		Expect(deploy.Spec.Replicas).To(HaveValue(BeEquivalentTo(1)))
+
+		// as kubectl scale and a HorizontalPodAutoscaler do it
+		scale := &autoscalingv1.Scale{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec:       autoscalingv1.ScaleSpec{Replicas: 3},
+		}
+		Expect(k8sClient.SubResource("scale").Update(ctx, deploy, client.WithSubResourceBody(scale))).To(Succeed())
+
+		// a change to the Gateway that rewrites the pod template
+		patch := client.MergeFrom(gateway.DeepCopy())
+		gateway.Spec.Infrastructure = &gatewayv1.GatewayInfrastructure{
+			Annotations: map[gatewayv1.AnnotationKey]gatewayv1.AnnotationValue{"example.com/owner": "edge-team"},
+		}
+		Expect(k8sClient.Patch(ctx, gateway, patch)).To(Succeed())
+
+		Eventually(func(gom Gomega, ctx context.Context) {
+			got := &appsv1.Deployment{}
+			get(ctx, gom, got, name)
+			gom.Expect(got.Spec.Template.Annotations).To(HaveKeyWithValue("example.com/owner", "edge-team"))
+			gom.Expect(got.Spec.Replicas).To(HaveValue(BeEquivalentTo(3)))
+		}).WithContext(ctx).WithTimeout(envtestReconcileTimeout).Should(Succeed())
+		Consistently(func(gom Gomega, ctx context.Context) {
+			got := &appsv1.Deployment{}
+			get(ctx, gom, got, name)
+			gom.Expect(got.Spec.Replicas).To(HaveValue(BeEquivalentTo(3)))
+		}).WithContext(ctx).WithTimeout(quietPeriod).Should(Succeed())
 	})
 
 	It("holds a route's status back until the pods serve the config that carries it", func(ctx context.Context) {

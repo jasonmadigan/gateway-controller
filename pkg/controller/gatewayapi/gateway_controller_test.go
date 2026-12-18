@@ -1219,10 +1219,9 @@ func TestReconcileRetriesALostWriteToItsOwnObject(t *testing.T) {
 	tr := &translation{}
 	mustReconcileGateway(t, c, tr)
 
-	// a spec change makes the next pass update the deployment, which races
-	compiled := compiledListener(testImage)
-	compiled.Spec.Replicas = new(int32(2))
-	tr.compiled = compiled
+	// a new image makes the next pass update the deployment, which races
+	const image = "registry.example/praxis:2"
+	tr.compiled = compiledListener(image)
 	if result, err := reconcileGateway(t, c, tr); err != nil || result.RequeueAfter != conflictRetry {
 		t.Fatalf("Reconcile() = %+v, %v, want a retry after %s and no error", result, err, conflictRetry)
 	}
@@ -1231,9 +1230,126 @@ func TestReconcileRetriesALostWriteToItsOwnObject(t *testing.T) {
 		gatewayv1.ListenerReasonPending)
 	mustReconcileGateway(t, c, tr)
 
-	if replicas := *stored(t, c, &appsv1.Deployment{}, testWorkloadKey).Spec.Replicas; replicas != 2 {
-		t.Errorf("replicas = %d after the retry, want 2", replicas)
+	if got := stored(t, c, &appsv1.Deployment{}, testWorkloadKey).Spec.Template.Spec.Containers[0].Image; got != image {
+		t.Errorf("image = %s after the retry, want %s", got, image)
 	}
 	requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonPending,
 		gatewayv1.ListenerReasonPending)
+}
+
+// the replica count is set when the deployment is created and left to
+// whoever scales it after, through a pass that rewrites the pod template too
+func TestReconcileLeavesTheReplicaCountToWhoeverScales(t *testing.T) {
+	t.Parallel()
+
+	c := workloadClient(t, interceptor.Funcs{}, testGateway())
+	tr := &translation{}
+	mustReconcileGateway(t, c, tr)
+	if replicas := *stored(t, c, &appsv1.Deployment{}, testWorkloadKey).Spec.Replicas; replicas != 1 {
+		t.Fatalf("replicas = %d on create, want 1", replicas)
+	}
+
+	scale(t, c, 3)
+	const image = "registry.example/praxis:2"
+	tr.compiled = compiledListener(image)
+	mustReconcileGateway(t, c, tr)
+	deploy := stored(t, c, &appsv1.Deployment{}, testWorkloadKey)
+	if got := deploy.Spec.Template.Spec.Containers[0].Image; *deploy.Spec.Replicas != 3 || got != image {
+		t.Errorf("replicas = %d, image = %s, want the 3 scaled to kept through the new template", *deploy.Spec.Replicas, got)
+	}
+}
+
+// a scale changes how many pods serve, not what they serve: the gateway stays
+// programmed on the pods that are ready, and a pod that comes up serving
+// another config holds it back like any other. a rollout is different: until
+// every pod is of the current template, the ready one may be the old one.
+func TestReconcileStaysProgrammedWhileItScalesAndWaitsOutARollout(t *testing.T) {
+	t.Parallel()
+
+	c := workloadClient(t, interceptor.Funcs{}, testGateway())
+	pods := &podsServing{}
+	r := gatewayReconciler(t, c, &translation{})
+	r.lagging = pods.read
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.Reconcile(t.Context(), reconcileRequest()); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+	}
+	report := func(status appsv1.DeploymentStatus) {
+		t.Helper()
+		deploy := stored(t, c, &appsv1.Deployment{}, testWorkloadKey)
+		status.ObservedGeneration = deploy.Generation
+		deploy.Status = status
+		if err := c.Status().Update(t.Context(), deploy); err != nil {
+			t.Fatalf("report the deployment's status: %v", err)
+		}
+	}
+	reconcile()
+	scale(t, c, 3)
+	assignAddress(t, c)
+
+	// two of the three ready
+	report(appsv1.DeploymentStatus{Replicas: 3, UpdatedReplicas: 3, ReadyReplicas: 2, AvailableReplicas: 2, UnavailableReplicas: 1})
+	pods.ready = 2
+	reconcile()
+	requireProgrammed(t, storedGateway(t, c), metav1.ConditionTrue, gatewayv1.GatewayReasonProgrammed,
+		gatewayv1.ListenerReasonProgrammed)
+
+	// the third ready, serving another config
+	markReady(t, c)
+	pods.ready, pods.lagging = 3, []string{"edge-praxis-5d4f-third"}
+	reconcile()
+	programmed := requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonPending,
+		gatewayv1.ListenerReasonPending)
+	if !strings.Contains(programmed.Message, "edge-praxis-5d4f-third") {
+		t.Errorf("message = %q, want the pod that does not serve the config named", programmed.Message)
+	}
+
+	pods.lagging = nil
+	reconcile()
+	requireProgrammed(t, storedGateway(t, c), metav1.ConditionTrue, gatewayv1.GatewayReasonProgrammed,
+		gatewayv1.ListenerReasonProgrammed)
+
+	// a rollout under way: a pod of the new template beside the three of the old
+	report(appsv1.DeploymentStatus{Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 3, AvailableReplicas: 3})
+	reconcile()
+	programmed = requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonPending,
+		gatewayv1.ListenerReasonPending)
+	if !strings.Contains(programmed.Message, "1 of 4 pods run the current settings") {
+		t.Errorf("message = %q, want the rollout counted", programmed.Message)
+	}
+}
+
+// a deployment scaled to zero leaves the gateway pending, saying so, with no
+// pod to wait for and nothing to look at again: scaling it up is a change to
+// the deployment, which brings the next pass
+func TestReconcileReportsADeploymentScaledToZero(t *testing.T) {
+	t.Parallel()
+
+	c := workloadClient(t, interceptor.Funcs{}, testGateway(), testRoute(testRouteName, parentRef("edge")))
+	r := gatewayReconciler(t, c, &translation{})
+	r.lagging = (&podsServing{}).read
+	if _, err := r.Reconcile(t.Context(), reconcileRequest()); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	scale(t, c, 0)
+	markReady(t, c)
+	assignAddress(t, c)
+
+	result, err := r.Reconcile(t.Context(), reconcileRequest())
+	if err != nil || result.RequeueAfter != 0 {
+		t.Fatalf("Reconcile() = %+v, %v, want nothing to look at again", result, err)
+	}
+	programmed := requireProgrammed(t, storedGateway(t, c), metav1.ConditionFalse, gatewayv1.GatewayReasonPending,
+		gatewayv1.ListenerReasonPending)
+	if !strings.Contains(programmed.Message, "scaled to zero") {
+		t.Errorf("message = %q, want it to say the deployment is scaled to zero", programmed.Message)
+	}
+	if replicas := *stored(t, c, &appsv1.Deployment{}, testWorkloadKey).Spec.Replicas; replicas != 0 {
+		t.Errorf("replicas = %d, want the zero scaled to", replicas)
+	}
+	if parents := storedRoute(t, c).Status.Parents; len(parents) != 1 {
+		t.Errorf("parents = %+v, want the route's written, as there is no pod to wait for", parents)
+	}
 }

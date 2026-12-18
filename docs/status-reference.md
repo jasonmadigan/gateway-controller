@@ -246,6 +246,23 @@ proxies.
 | `usedBy` | policy controller | `namespace/name` of every Proxy whose spec references this policy — computed from the specs, whether or not those proxies have published. Sorted. |
 | `programmedBy` | proxy controller (claims), policy controller (prunes) | `namespace/name` of every Proxy whose **published** configuration renders this policy. Sorted. `usedBy` and `programmedBy` differ by publication: a proxy that references but has not (yet) published appears in `usedBy` only. Entries whose proxy no longer references the policy are pruned by the policy controller, so the two fields cannot disagree about who references the policy. |
 
+## Gateway API status
+
+With `--enable-gateway-api` the controller also writes status on GatewayClass,
+Gateway and HTTPRoute, through the condition types and reasons Gateway API
+defines. The [README](../README.md#gateway-api) says what each state means.
+A Gateway's `Programmed=False` can also carry these reasons, which are not
+Gateway API's own:
+
+| Reason | Meaning |
+|-|-|
+| `ConfigMapPublicationFailed`, `PolicyDocumentsPublicationFailed`, `DeploymentPublicationFailed`, `ServicePublicationFailed` | The controller failed to write that child of the Gateway's proxy and will retry, as for a [Proxy](#reason-vocabulary). The message names the stage and leaves out the API error. Children written earlier in the same attempt stay written. |
+| `CertificatePublicationFailed` | The controller failed to write the copy of a listener certificate that is in another namespace, or its record of the copies, and will retry. It is not counted in `gateway_controller_publication_failures_total`. |
+| `ConfigMapSizeLimitExceeded` | The configuration generated for the Gateway, or the policy documents it runs, exceed the ConfigMap admission limit. None of the proxy's objects is written and the previously published configuration keeps serving. |
+
+A listener's `Programmed` follows its Gateway's and reports all of these as
+`Pending`, since Gateway API gives a listener fewer reasons.
+
 ## Non-claims
 
 These are the claims the status deliberately does **not** make. Tooling that

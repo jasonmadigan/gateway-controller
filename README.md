@@ -46,7 +46,7 @@ Custom metrics, registered alongside controller-runtime's built-ins:
 |---|---|---|
 | `gateway_controller_reconcile_outcomes_total` | `controller` (`proxy`, `policy`), `outcome` | Reconciles by outcome. Unlike the built-in reconcile counter, this counts terminal-in-status failures that return no error — `validation_error`, `render_error`, `service_family_conflict`, `unresolved_refs`, `invalid_document` — which the built-in records as success. `succeeded`, `error`, and `not_found` (the no-op reconcile of a deleted object) complete the vocabulary. |
 | `gateway_controller_unresolved_reference_proxies` | — | Proxies whose references are unresolved, each requeued to poll every 30s: the apiserver load that poll represents. Process state, so it reads empty until the first reconcile after a restart repopulates it. |
-| `gateway_controller_publication_failures_total` | `stage` (`configmap`, `policydocuments`, `deployment`, `service`) | Failed child-resource publications by stage; the reconcile returns an error and the workqueue retries. |
+| `gateway_controller_publication_failures_total` | `stage` (`configmap`, `policydocuments`, `deployment`, `service`) | Failed child-resource publications by stage, for a Proxy or a Gateway; the reconcile returns an error and the workqueue retries. |
 | `gateway_controller_publication_failed_proxies` | — | Number of Proxies whose last observed publication attempt failed. Repeated failures count once per Proxy. A successful publication or deletion removes the Proxy from the gauge. |
 | `gateway_controller_policy_status_conflicts_total` | `writer` (`policy`, `proxy`) | Optimistic-lock conflicts while patching policy status — the two-writer contention on shared policies that is otherwise silent; the workqueue retries from a fresh read. |
 
@@ -114,6 +114,101 @@ scrape_configs:
         regex: "8080"
         action: keep
 ```
+
+## Gateway API
+
+Gateway API support is opt-in. `--enable-gateway-api` starts its controllers.
+Gateways run the digest-pinned Praxis image the AIGateway controller renders,
+which `--praxis-image` or `RELATED_IMAGE_PRAXIS` overrides.
+
+A GatewayClass whose `spec.controllerName` is `praxis.io/gateway-controller`
+gets `Accepted=True` and the supported features in its status. A class that
+sets `parametersRef` is refused with `InvalidParameters`, and its Gateways are
+not served.
+
+Each Gateway of an accepted class runs Praxis in a Deployment behind a
+LoadBalancer Service, both named `<gateway>-<class>` (shortened, with a hash,
+where that is not a valid Service name), with its config in a ConfigMap. The
+Gateway owns all three. HTTPRoutes attach to its listeners and get a parent
+status entry for it; a rule Praxis cannot serve is left out and reported there.
+A listener certificate from another namespace is served from a copy, as
+described below. The Gateway is `Programmed` once its Deployment is ready,
+every ready pod serves its current config and its Service has a load balancer
+address, which becomes the Gateway's. Route status waits for the pods too, for
+up to 30 seconds. The manager asks each pod which config it serves on port
+19902, or the first free port above it when a listener takes it, so it has to
+be able to reach the pods. A stopping pod goes on accepting connections for 5
+seconds before Praxis stops, so the Service drops it first and a rollout
+refuses no connection. A name some other owner holds, a Proxy's workload for
+one, is not taken over: the Gateway reports `Programmed=False` with
+`NoResources`.
+
+A write the API server refuses is reported as a `Proxy` reports its own:
+`Programmed=False` with a reason that names the object, such as
+`DeploymentPublicationFailed`, and a message that leaves the API error to the
+manager's log. It is retried, and when it is one of the proxy's own objects
+it is counted in `gateway_controller_publication_failures_total`. Writes
+before it in the same pass may have gone through, so the pods can come to
+serve a new configuration while the Gateway reports the failure. A
+configuration too large for its ConfigMap is reported with
+`ConfigMapSizeLimitExceeded` before any of the proxy's objects is written,
+and what was published before goes on serving. A rollout its Deployment gave
+up on is named in the `Programmed` message. The
+[status reference](docs/status-reference.md#gateway-api-status) lists the
+reasons. A name another owner holds and a write that lost a race are not
+counted as failures. Gateway reconciles are not in
+`gateway_controller_reconcile_outcomes_total`: a Gateway or route the
+controller refuses shows in its status and, in the built-in reconcile
+counter, as a success.
+
+A Gateway's pods roll only for what Praxis cannot apply without restarting:
+a listener's port or certificates change, one of a listener's several
+certificates gets new content, which Praxis does not reread, or the image
+changes. Anything else reloads in place, including a route change that
+changes which chains a listener runs, which would roll a `Proxy`'s pods.
+`kubectl rollout restart` rolls a Gateway's pods as it would any
+Deployment's. A `Proxy` keeps the
+[reload matrix](docs/operations.md#configuration-changes-the-reload-matrix).
+
+The controller is built against the Gateway API version in `go.mod`. Newer
+CRDs can give an object fields that version does not have, and such an object
+is refused rather than acted on in part, with a message naming the fields: a
+GatewayClass is not accepted (`UnsupportedVersion`) and none of its Gateways
+are served, a Gateway gets `Accepted=False` and is not served, and an
+HTTPRoute is not attached and gets `Accepted=False` (`UnsupportedValue`) on
+its parent. A ReferenceGrant with such a field grants nothing, which the
+manager logs. Fields under `status` and `metadata` are not counted.
+
+The default install leaves the layer off and grants no Gateway API permissions.
+`config/gateway-api` is the default install plus the layer's ClusterRole and
+binding, `--enable-gateway-api` and a GatewayClass named `praxis`, with the
+manager's memory limit raised from 128 Mi to 384 Mi: rendering a config near
+the 1 MiB a ConfigMap holds took it past 128 Mi. The role lets the manager
+patch pods, to prompt their kubelet to sync the config at once, and a
+ValidatingAdmissionPolicy in the overlay holds it to that: the manager's
+service account may change only the `praxis.io/config-revision`,
+`praxis.io/config-prompted-at` and `praxis.io/config-prompts` annotations, and
+only on pods labelled `app.kubernetes.io/managed-by=gateway-controller`. The
+policy, and the sleep that keeps a stopping pod accepting, need Kubernetes 1.30
+or newer. Install the Gateway API CRDs first: standard channel, v1.5 or newer.
+
+A pod mounts only Secrets of its own namespace, so a listener certificate
+that a ReferenceGrant lets a Gateway take from another namespace is copied
+into the Gateway's, as a `kubernetes.io/tls` Secret the Gateway owns, read
+again from its source every minute. This is a stopgap: the private key then
+also sits in the Gateway's namespace, and the proper fix is to deliver
+certificates from the control plane to the proxy, which Praxis has no API for
+yet. A second ValidatingAdmissionPolicy holds the manager to writing only
+these copies, and a name another Secret holds is never written: the listener
+reports `Programmed=False`.
+
+```console
+kubectl apply -k config/gateway-api
+```
+
+If the cluster does not serve those CRDs when the manager starts, or the
+manager is not allowed to watch them, it logs that the Gateway API controllers
+were not started and runs the others. Restart it once that is put right.
 
 ## Development
 

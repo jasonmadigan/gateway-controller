@@ -37,8 +37,8 @@ help: ## Display this help.
 # module. All CRD and object markers live under api/.
 #
 # RBAC is generated once per API layer rather than once for the whole tree.
-# The two layers are sibling packages, so each path selects one of them
-# without having to exclude the other.
+# The layers are sibling packages, so each path selects one of them
+# without having to exclude the others.
 #
 # The praxis core path is the same one a downstream controller importing
 # this layer runs, which makes config/rbac/role.yaml the reference copy of
@@ -51,6 +51,8 @@ manifests: controller-gen ## Generate CRD and RBAC manifests.
 		output:rbac:artifacts:config=config/rbac
 	$(CONTROLLER_GEN) rbac:roleName=aigateway-manager-role paths="./pkg/controller/aigateway/..." \
 		output:rbac:artifacts:config=config/rbac/aigateway
+	$(CONTROLLER_GEN) rbac:roleName=gatewayapi-manager-role paths="./pkg/controller/gatewayapi/..." \
+		output:rbac:artifacts:config=config/rbac/gatewayapi
 
 .PHONY: generate
 generate: controller-gen ## Generate deepcopy implementations.

@@ -68,8 +68,8 @@ func main() {
 		utilruntime.Must(gatewayapi.AddToScheme(scheme))
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), praxis.ManagerOptions(
-		scheme, metricsAddr, probeAddr, enableLeaderElection))
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(),
+		managerOptions(scheme, metricsAddr, probeAddr, enableLeaderElection))
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
 		os.Exit(1)
@@ -108,6 +108,15 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// managerOptions adds to the shared options what only this binary can promise.
+func managerOptions(scheme *runtime.Scheme, metricsAddr, probeAddr string, leaderElect bool) ctrl.Options {
+	opts := praxis.ManagerOptions(scheme, metricsAddr, probeAddr, leaderElect)
+	// main returns as soon as the manager stops, so the lease can go at once
+	// and the next pod need not wait for it to expire
+	opts.LeaderElectionReleaseOnCancel = true
+	return opts
 }
 
 // gatewayAPIOptions gives gateways the image resolved for --praxis-image.
